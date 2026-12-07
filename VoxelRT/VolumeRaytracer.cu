@@ -54,12 +54,15 @@ __host__ BitArray::BitArray(const BitArray &other, bool isGPU) : size(other.size
 }
 __host__ BitArray::BitArray(size_t num_bits, bool isGPU) : size(num_bits)
 {
+    const size_t words = (size + 31) / 32;
     if (isGPU)
     {
-        cudaMalloc((void **)&data, (size + 31) / 32 * sizeof(uint32_t));
+        cudaMalloc((void **)&data, words * sizeof(uint32_t));
+        if (data != nullptr)
+            cudaMemset(data, 0, words * sizeof(uint32_t));
         return;
     }
-    data = new uint32_t[(size + 31) / 32];
+    data = new uint32_t[words]();
 }
 
 __device__ __host__ bool BitArray::operator[](size_t index) const
@@ -128,57 +131,106 @@ __device__ bool aabb_contains(const float3 &pos, const float3 &min, const float3
     return pos.x >= min.x && pos.x <= max.x && pos.y >= min.y && pos.y <= max.y && pos.z >= min.z && pos.z <= max.z;
 }
 
+// pos is in grid units. unitsPerT is how many of those units the ray moves per t
+// (negative when traveling toward -axis). A ray that starts exactly on a cell
+// boundary while traveling negative is already in the cell on the negative side;
+// truncating toward zero would keep it in the cell it is leaving.
+__device__ void SetupGridCell(float pos, float unitsPerT, int &cell, float &tMax)
+{
+    cell = static_cast<int>(floorf(pos));
+    if (unitsPerT < 0.0f && pos == static_cast<float>(cell))
+        --cell;
+    if (unitsPerT != 0.0f)
+    {
+        const int step = unitsPerT > 0.0f ? 1 : -1;
+        const float boundary = static_cast<float>(cell + (step > 0));
+        tMax = (boundary - pos) / unitsPerT;
+    }
+    else
+    {
+        tMax = FLT_INF;
+    }
+}
+
+// tMax - tDelta is NaN when an axis is parallel (both inf). Ignore that axis.
+__device__ float AxisEntryTime(float tMax, float tDelta, float dir)
+{
+    return (dir != 0.0f) ? (tMax - tDelta) : -FLT_INF;
+}
+
+__device__ float AxisExitTime(float tMax, float dir)
+{
+    return (dir != 0.0f) ? tMax : FLT_INF;
+}
+
 __device__ bool RayIntersectsAABB(const float3 &start, const float3 &direction, const float3 &bmin, const float3 &bmax,
                                   float3 *out_intersect, float3 *out_normal)
 {
-    float inv_dir_x = 1.0f / (direction.x == 0 ? FLT_EPS : direction.x);
-    float inv_dir_y = 1.0f / (direction.y == 0 ? FLT_EPS : direction.y);
-    float inv_dir_z = 1.0f / (direction.z == 0 ? FLT_EPS : direction.z);
+    // Slab test. Parallel axes are rejected when the origin is outside the slab
+    // instead of substituting a tiny direction (that both misses and false-hits).
+    // The reported normal points along the ray (into the box), matching DDA.
+    // A ray that starts inside reports a zero normal and the origin itself.
+    const float origin[3] = {start.x, start.y, start.z};
+    const float dir[3] = {direction.x, direction.y, direction.z};
+    const float boxMin[3] = {bmin.x, bmin.y, bmin.z};
+    const float boxMax[3] = {bmax.x, bmax.y, bmax.z};
 
-    float t_min_x = (bmin.x - start.x) * inv_dir_x;
-    float t_max_x = (bmax.x - start.x) * inv_dir_x;
-    float t_min_y = (bmin.y - start.y) * inv_dir_y;
-    float t_max_y = (bmax.y - start.y) * inv_dir_y;
-    float t_min_z = (bmin.z - start.z) * inv_dir_z;
-    float t_max_z = (bmax.z - start.z) * inv_dir_z;
+    float tEnter = -FLT_INF;
+    float tExit = FLT_INF;
+    int enterAxis = -1;
+    float enterSign = 1.0f;
 
-    float t1_x = fminf(t_min_x, t_max_x);
-    float t2_x = fmaxf(t_min_x, t_max_x);
-    float t1_y = fminf(t_min_y, t_max_y);
-    float t2_y = fmaxf(t_min_y, t_max_y);
-    float t1_z = fminf(t_min_z, t_max_z);
-    float t2_z = fmaxf(t_min_z, t_max_z);
-
-    // Determine which axis had the largest entering time (the entry face).
-    // Use an explicit argmax rather than floating-point equality to avoid
-    // misidentifying the axis when two slab values are numerically equal.
-    float t_min;
-    int   normalAxis; // 0=x, 1=y, 2=z
-    if (t1_x >= t1_y && t1_x >= t1_z) { t_min = t1_x; normalAxis = 0; }
-    else if (t1_y >= t1_z)             { t_min = t1_y; normalAxis = 1; }
-    else                               { t_min = t1_z; normalAxis = 2; }
-
-    float t_max = fminf(fminf(t2_x, t2_y), t2_z); // Smallest exiting time
-
-    if (t_max < fmaxf(t_min, 0.0f))
+    for (int axis = 0; axis < 3; ++axis)
     {
-        return false; // No intersection
+        if (fabsf(dir[axis]) <= FLT_EPS_DDA)
+        {
+            if (origin[axis] < boxMin[axis] || origin[axis] > boxMax[axis])
+                return false;
+            continue;
+        }
+        const float inv = 1.0f / dir[axis];
+        float t1 = (boxMin[axis] - origin[axis]) * inv;
+        float t2 = (boxMax[axis] - origin[axis]) * inv;
+        if (t1 > t2)
+        {
+            const float swap = t1;
+            t1 = t2;
+            t2 = swap;
+        }
+        if (t1 > tEnter)
+        {
+            tEnter = t1;
+            enterAxis = axis;
+            enterSign = dir[axis] > 0.0f ? 1.0f : -1.0f;
+        }
+        if (t2 < tExit)
+            tExit = t2;
+        if (tExit < tEnter)
+            return false;
     }
+
+    if (tExit < 0.0f)
+        return false;
+
+    const bool startedInside = !(tEnter > 0.0f);
+    const float tHit = startedInside ? 0.0f : tEnter;
     if (out_intersect)
     {
-        *out_intersect = make_float3(start.x + t_min * direction.x, start.y + t_min * direction.y, start.z + t_min * direction.z);
+        *out_intersect = make_float3(start.x + tHit * direction.x, start.y + tHit * direction.y,
+                                     start.z + tHit * direction.z);
     }
-
     if (out_normal)
     {
-        if (normalAxis == 0)
-            *out_normal = make_float3((inv_dir_x < 0.0f) ? -1.0f : 1.0f, 0.0f, 0.0f);
-        else if (normalAxis == 1)
-            *out_normal = make_float3(0.0f, (inv_dir_y < 0.0f) ? -1.0f : 1.0f, 0.0f);
+        if (!startedInside && enterAxis >= 0)
+        {
+            *out_normal = make_float3(enterAxis == 0 ? enterSign : 0.0f, enterAxis == 1 ? enterSign : 0.0f,
+                                      enterAxis == 2 ? enterSign : 0.0f);
+        }
         else
-            *out_normal = make_float3(0.0f, 0.0f, (inv_dir_z < 0.0f) ? -1.0f : 1.0f);
+        {
+            *out_normal = make_float3(0.0f, 0.0f, 0.0f);
+        }
     }
-
     return true;
 }
 
@@ -191,10 +243,6 @@ __device__ void DDARayTraversal(const DDARayParams<float3, 3> &Params, DDARayRes
     float dx = Params.direction.x;
     float dy = Params.direction.y;
     float dz = Params.direction.z;
-
-    int cell_x = static_cast<int>(x);
-    int cell_y = static_cast<int>(y);
-    int cell_z = static_cast<int>(z);
 
     // start tracing
     int depth = Params.VoxelBuffer.dimensions[2];
@@ -209,9 +257,11 @@ __device__ void DDARayTraversal(const DDARayParams<float3, 3> &Params, DDARayRes
     float tDelta_y = (dy != 0) ? fabs(1.0f / dy) : FLT_INF;
     float tDelta_z = (dz != 0) ? fabs(1.0f / dz) : FLT_INF;
 
-    float tMax_x = (dx != 0) ? (((cell_x + (step_x > 0)) - x) / dx) : FLT_INF;
-    float tMax_y = (dy != 0) ? (((cell_y + (step_y > 0)) - y) / dy) : FLT_INF;
-    float tMax_z = (dz != 0) ? (((cell_z + (step_z > 0)) - z) / dz) : FLT_INF;
+    int cell_x, cell_y, cell_z;
+    float tMax_x, tMax_y, tMax_z;
+    SetupGridCell(x, dx, cell_x, tMax_x);
+    SetupGridCell(y, dy, cell_y, tMax_y);
+    SetupGridCell(z, dz, cell_z, tMax_z);
 
     DDARayResults<float3> returnResults;
     returnResults.HitIntersectedPoint = make_float3(x, y, z);
@@ -301,11 +351,11 @@ __device__ void DDARayTraversal(const DDARayParams<float3, 3> &Params, DDARayRes
                                                   &aabb_pos, &aabb_normal))
                             {
                                 returnResults.hit = true;
-                                returnResults.HitNormal = aabb_normal;
-                                if (step != 0)
-                                {
-                                    returnResults.HitIntersectedPoint = aabb_pos;
-                                }
+                                // A zero normal means the ray started inside the tight bounds,
+                                // so keep the face normal from the step that entered this cell.
+                                if (aabb_normal.x != 0.0f || aabb_normal.y != 0.0f || aabb_normal.z != 0.0f)
+                                    returnResults.HitNormal = aabb_normal;
+                                returnResults.HitIntersectedPoint = aabb_pos;
                                 exit = true;
                             }
                         }
@@ -782,18 +832,19 @@ __device__ bool RaytraceFast(int maxSteps, float3 origin, float3 ray,
     const float ox = start.x, oy = start.y, oz = start.z;
     const float dx = ray.x,  dy = ray.y,   dz = ray.z;
 
-    int cx = (int)ox, cy = (int)oy, cz = (int)oz;
-    const int sx = (dx > 0) ? 1 : -1;
-    const int sy = (dy > 0) ? 1 : -1;
-    const int sz = (dz > 0) ? 1 : -1;
+    const int sx = (dx > 0.0f) ? 1 : -1;
+    const int sy = (dy > 0.0f) ? 1 : -1;
+    const int sz = (dz > 0.0f) ? 1 : -1;
 
     const float tdx = (dx != 0.0f) ? fabsf(1.0f / dx) : FLT_INF;
     const float tdy = (dy != 0.0f) ? fabsf(1.0f / dy) : FLT_INF;
     const float tdz = (dz != 0.0f) ? fabsf(1.0f / dz) : FLT_INF;
 
-    float tmx = (dx != 0.0f) ? (((cx + (sx > 0)) - ox) / dx) : FLT_INF;
-    float tmy = (dy != 0.0f) ? (((cy + (sy > 0)) - oy) / dy) : FLT_INF;
-    float tmz = (dz != 0.0f) ? (((cz + (sz > 0)) - oz) / dz) : FLT_INF;
+    int cx, cy, cz;
+    float tmx, tmy, tmz;
+    SetupGridCell(ox, dx, cx, tmx);
+    SetupGridCell(oy, dy, cy, tmy);
+    SetupGridCell(oz, dz, cz, tmz);
 
     float3 hitNormal = start_normal;
     float3 hitPos    = make_float3(0.0f, 0.0f, 0.0f);
@@ -830,12 +881,14 @@ __device__ bool RaytraceFast(int maxSteps, float3 origin, float3 ray,
             (unsigned)cz >= (unsigned)lD)
             break;
 
-		int tcx = cx + brickVoxelIndexOffset.x * invFactor;
-		int tcy = cy + brickVoxelIndexOffset.y * invFactor;
-		int tcz = cz + brickVoxelIndexOffset.z * invFactor;
-		tcx = wrap(tcx, lW);
-		tcy = wrap(tcy, lH);
-		tcz = wrap(tcz, lD);
+        // Voxel offset is a multiple of the brick size. Divide in integer space so a
+        // large offset cannot round to the wrong brick in float32.
+        int tcx = cx + brickVoxelIndexOffset.x / factor;
+        int tcy = cy + brickVoxelIndexOffset.y / factor;
+        int tcz = cz + brickVoxelIndexOffset.z / factor;
+        tcx = wrap(tcx, lW);
+        tcy = wrap(tcy, lH);
+        tcz = wrap(tcz, lD);
 
         const uint32_t chunkIdx = GetSampleIndex(tcx, tcy, tcz, lW, lH);
         const bool occupied = ((gridRaw[chunkIdx >> 5] >> (chunkIdx & 31)) & 1u) != 0;
@@ -848,7 +901,7 @@ __device__ bool RaytraceFast(int maxSteps, float3 origin, float3 ray,
             // We skip d-1 EXTRA cells by actually stepping the DDA d-1 more times
             // (so no cell-coordinate desync). The standard step at the bottom
             // advances 1 more cell, for a total of d cells skipped.
-            const int d = (int)distField[chunkIdx];
+            const int d = distField ? (int)distField[chunkIdx] : 1;
             for (int k = 1; k < d && total < maxSteps; ++k)
             {
                 DDA_OUTER_STEP();
@@ -884,26 +937,29 @@ __device__ bool RaytraceFast(int maxSteps, float3 origin, float3 ray,
                     DDA_OUTER_STEP();
                     continue;
                 }
-				hitNormal = boundsNormal;
+                // Non-zero only when the ray actually enters the tight bounds.
+                // A zero normal means we started inside them; keep the cell-entry normal.
+                if (boundsNormal.x != 0.0f || boundsNormal.y != 0.0f || boundsNormal.z != 0.0f)
+                    hitNormal = boundsNormal;
 
-                // ---- Compute ray entry time into current outer cell ----
-                // At this point in the DDA, tmx/tmy/tmz hold the t-values of
-                // the NEXT boundary for each axis.  tmx - tdx is the t when the
-                // ray last crossed an x-boundary, i.e. when it entered this cell.
-                // Entry time = max of all three "last crossed" values, clamped ≥ 0
-                // (negative means the ray started inside the grid already).
-                float tEntry = fmaxf(fmaxf(tmx - tdx, tmy - tdy), tmz - tdz);
-                tEntry = fmaxf(tEntry, 0.0f);
+                // tmx/tmy/tmz are the next boundary crossings. Subtracting tDelta
+                // recovers the time this cell was entered. Parallel axes are inf-inf
+                // and must be ignored or the entry time becomes NaN.
+                float tEntry = fmaxf(0.0f, fmaxf(AxisEntryTime(tmx, tdx, dx),
+                                        fmaxf(AxisEntryTime(tmy, tdy, dy), AxisEntryTime(tmz, tdz, dz))));
+                const float tExit = fminf(AxisExitTime(tmx, dx),
+                                    fminf(AxisExitTime(tmy, dy), AxisExitTime(tmz, dz)));
 
                 float boundsEntryT = 0.0f;
-                if (dx != 0.0f) {
+                const float adx = fabsf(dx), ady = fabsf(dy), adz = fabsf(dz);
+                if (adx >= ady && adx >= adz && dx != 0.0f)
                     boundsEntryT = (boundsEntry.x - ox) / dx;
-                } else if (dy != 0.0f) {
+                else if (ady >= adz && dy != 0.0f)
                     boundsEntryT = (boundsEntry.y - oy) / dy;
-                } else {
+                else if (dz != 0.0f)
                     boundsEntryT = (boundsEntry.z - oz) / dz;
-                }
-                tEntry = fmaxf(tEntry, boundsEntryT);
+                if (boundsEntryT > 0.0f)
+                    tEntry = fmaxf(tEntry, boundsEntryT);
 
                 // ---- Brick-local ray start in [0, bd) ----
                 float blx = (ox + tEntry * dx - (float)cx) * fbd;
@@ -913,19 +969,16 @@ __device__ bool RaytraceFast(int maxSteps, float3 origin, float3 ray,
                 bly = fmaxf(0.0f, fminf(bly, fbd - 1e-4f));
                 blz = fmaxf(0.0f, fminf(blz, fbd - 1e-4f));
 
-                int bx = (int)blx, by = (int)bly, bz = (int)blz;
+                int bx, by, bz;
+                float itmx, itmy, itmz;
+                SetupGridCell(blx, dx * fbd, bx, itmx);
+                SetupGridCell(bly, dy * fbd, by, itmy);
+                SetupGridCell(blz, dz * fbd, bz, itmz);
 
                 // Inner tDelta: one brick cell = 1/bd outer cell = tdx/bd of t.
                 const float itdx = tdx * inv_bd;
                 const float itdy = tdy * inv_bd;
                 const float itdz = tdz * inv_bd;
-
-                // Inner tMax: t-offset from tEntry to the first brick-cell boundary.
-                // Rate in brick-space: dx * bd brick-units per t-unit.
-                // Distance to next boundary: (bx+(sx>0)) - blx  (in brick units).
-                float itmx = (dx != 0.0f) ? (((bx + (sx > 0)) - blx) / (dx * fbd)) : FLT_INF;
-                float itmy = (dy != 0.0f) ? (((by + (sy > 0)) - bly) / (dy * fbd)) : FLT_INF;
-                float itmz = (dz != 0.0f) ? (((bz + (sz > 0)) - blz) / (dz * fbd)) : FLT_INF;
 
                 // Initialise to the outer-cell entry face normal so that if
                 // the very first inner cell is occupied (is==0), we return the
@@ -941,14 +994,15 @@ __device__ bool RaytraceFast(int maxSteps, float3 origin, float3 ray,
                         (unsigned)bz >= (unsigned)bd)
                         break;
 
+                    const float it = fmaxf(0.0f, fmaxf(AxisEntryTime(itmx, itdx, dx),
+                                             fmaxf(AxisEntryTime(itmy, itdy, dy), AxisEntryTime(itmz, itdz, dz))));
+                    // Don't walk voxels that belong to the next low-res cell.
+                    if (tEntry + it > tExit + 1e-4f)
+                        break;
+
                     const uint32_t vi = GetSampleIndex(bx, by, bz, bd, bd);
                     if ((brickData[vi >> 5] >> (vi & 31)) & 1u)
                     {
-                        // Entry t of this brick cell = tEntry + max(last-axis-crossing-dt)
-                        // All inner tMax values are dt offsets from tEntry.
-                        // itmx - itdx = dt of x-entry of current cell. max gives cell entry dt.
-                        float it = fmaxf(fmaxf(itmx - itdx, itmy - itdy), itmz - itdz);
-                        it = fmaxf(it, 0.0f);
                         const float globalT = tEntry + it;
                         // World-space hit: start_world = origin, move globalT in
                         // low-res units * factor = world units.

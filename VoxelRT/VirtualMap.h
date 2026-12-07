@@ -15,14 +15,14 @@ public:
 	}
 
 	std::array<int, Dim> GetPhysicalSlot(std::array<int, Dim> targetVirtualSlot) const {
-		#define wrap(x, n) ((x % n) + n) % n
-		std::array<int, Dim> physicalSlot;
+		std::array<int, Dim> physicalSlot{};
 		for (size_t i = 0; i < Dim; ++i) {
-			int m = dimensions[i] / 2;
-			int r = wrap(anchor[i] + targetVirtualSlot[i], dimensions[i]);
+			const int n = dimensions[i];
+			int r = n == 0 ? 0 : (anchor[i] + targetVirtualSlot[i]) % n;
+			if (r < 0)
+				r += n;
 			physicalSlot[i] = r;
 		}
-		#undef wrap
 		return physicalSlot;
 	}
 };

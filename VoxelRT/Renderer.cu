@@ -1,6 +1,7 @@
 #include "Renderer.cuh"
 #include "cuda_noise.cuh"
 #include "helper_math.h"
+#include <cmath>
 
 using namespace GPUDDA;
 //#define DEBUG_VIEW
@@ -33,20 +34,22 @@ bool floatingOriginEnabled = false;
 float3 minFloatingOriginBounds = make_float3(0, 0, 0);
 float3 maxFloatingOriginBounds = make_float3(0, 0, 0);
 
-int3 floatingOriginVoxelOffset(float3 origin) {
-	float xWidth = maxFloatingOriginBounds.x - minFloatingOriginBounds.x;
-	float yWidth = maxFloatingOriginBounds.y - minFloatingOriginBounds.y;
-	float zWidth = maxFloatingOriginBounds.z - minFloatingOriginBounds.z;
-	return make_int3(static_cast<int>(floorf(origin.x / xWidth) * xWidth),
-		static_cast<int>(floorf(origin.y / yWidth) * yWidth),
-		static_cast<int>(floorf(origin.z / zWidth) * zWidth));
-}
-
-float3 floatingOrigin(float3 origin) {
-	origin.x = wrapf(origin.x, minFloatingOriginBounds.x, maxFloatingOriginBounds.x);
-	origin.y = wrapf(origin.y, minFloatingOriginBounds.y, maxFloatingOriginBounds.y);
-	origin.z = wrapf(origin.z, minFloatingOriginBounds.z, maxFloatingOriginBounds.z);
-	return origin;
+// Wrapped coordinate is in [min, max). Offset is an integer multiple of the period
+// and is computed with the same floor the streaming manager uses, so the two
+// cannot disagree at a chunk boundary the way fmod and floor can.
+void splitFloatingOrigin(double value, double minBound, double maxBound, double& wrapped, long long& voxelOffset) {
+	const double period = maxBound - minBound;
+	if (!(period > 0.0)) {
+		wrapped = value;
+		voxelOffset = 0;
+		return;
+	}
+	const double tiles = std::floor((value - minBound) / period);
+	const double offset = tiles * period;
+	wrapped = value - offset;
+	if (wrapped < minBound || wrapped >= maxBound)
+		wrapped = minBound;
+	voxelOffset = static_cast<long long>(std::llround(offset));
 }
 
 void Graphics::EnableFloatingOrigin(bool enable, float3  _minFloatingOriginBounds, float3 _maxFloatingOriginBounds) {
@@ -123,21 +126,26 @@ __device__ float3 calculateColor(float3 camPos, float3 normal, float3 position, 
 {
 	out_steps = 0;
 
-	// shadow
+	// Shadow rays travel toward the light. Bias along the outward normal so the
+	// trace does not immediately re-hit the voxel we just shaded.
 	float3 shadowRay = normalize(g_env.LightDirection);
-	float3 shadowPos = position + shadowRay * 0.01f;
-
-	float3 shadowNormal;
-	int steps = 0;
-	bool hit = false;// Raytrace(MAX_STEPS, shadowPos, shadowRay, chunks[0], chunksData, chunkBoundingBoxes, factor, steps, shadowNormal, shadowPos);
-	out_steps += steps;
-	float lDot = fmaxf(dot(normal, g_env.LightDirection), 0) * (hit ? 0 : 1);
+	const float ndotl = fmaxf(dot(normal, g_env.LightDirection), 0.0f);
+	bool inShadow = false;
+	if (ndotl > 0.0f && chunks != nullptr && chunksData != nullptr && chunkBoundingBoxes != nullptr)
+	{
+		float3 shadowPos = position + normal * 0.02f;
+		float3 shadowNormal;
+		int steps = 0;
+		inShadow = Raytrace(MAX_STEPS, shadowPos, shadowRay, chunks[0], chunksData, chunkBoundingBoxes, factor, steps, shadowNormal, shadowPos);
+		out_steps += steps;
+	}
+	float lDot = ndotl * (inShadow ? 0.0f : 1.0f);
 	float3 diffuse = lDot * g_env.LightColor;
 	float3 ambient = g_env.AmbientColor * lerp(0.25, 1.0, dot(normal, make_float3(0, 1, 0)) * 0.5 + 0.5);
 	float3 color = diffuse + ambient;
 
 	// specular
-	if (!hit)
+	if (!inShadow)
 	{
 		float3 viewDir = normalize(camPos - position);          // surface → camera
 		float3 reflectDir = reflect(-g_env.LightDirection, normal); // incident = light→surface
@@ -168,6 +176,7 @@ __device__ float3 calculateColor(float3 camPos, float3 normal, float3 position, 
 
 			float3 samplePos = position + normal * 0.01f;
 			float3 sampleNormal;
+			int steps = 0;
 			bool hit = Raytrace(8, samplePos, sampleDir, chunks[0], chunksData, chunkBoundingBoxes, factor, steps,
 				sampleNormal, samplePos);
 			if (hit)
@@ -197,6 +206,54 @@ __device__ float3 calculateColor(float3 camPos, float3 normal, float3 position, 
 	return color;
 }
 
+__device__ int checkerboardRow(int x, int threadY)
+{
+	if (!ENABLE_CHECKERBOARD_RENDER)
+		return threadY;
+	// XOR flips which field is drawn this frame without shifting the whole
+	// image down a row (that dropped row 0 and wrote past the last row).
+	return threadY * 2 + ((x ^ static_cast<int>(dFrameInfo.FrameNumber)) & 1);
+}
+
+__device__ float3 skyColor(float3 rayDir)
+{
+	// Ray components are signed. Writing them raw clamps every negative
+	// channel to black, so half of the sky is missing.
+	return rayDir * 0.5f + make_float3(0.5f, 0.5f, 0.5f);
+}
+
+__device__ float3 shadeFast(float3 camPos, float3 normal, float3 position,
+	VoxelBuffer3D chunks, BrickPool bricks, const uint8_t* distField, int factor)
+{
+	float3 lightDir = g_env.LightDirection;
+	const float ndotl = fmaxf(dot(normal, lightDir), 0.0f);
+	bool inShadow = false;
+	if (ndotl > 0.0f)
+	{
+		float3 shadowOrigin = position + normal * 0.02f;
+		float3 shadowNormal, shadowHit;
+		int steps = 0;
+		inShadow = RaytraceFast(MAX_STEPS, shadowOrigin, lightDir, chunks, bricks, distField, factor, steps, shadowNormal, shadowHit);
+	}
+
+	float3 color = ndotl * (inShadow ? 0.0f : 1.0f) * g_env.LightColor;
+	color += g_env.AmbientColor * lerp(0.25f, 1.0f, dot(normal, make_float3(0.0f, 1.0f, 0.0f)) * 0.5f + 0.5f);
+
+	if (!inShadow)
+	{
+		float3 toCam = camPos - position;
+		const float dist2 = dot(toCam, toCam);
+		if (dist2 > 1e-8f)
+		{
+			float3 viewDir = toCam * rsqrtf(dist2);
+			float3 reflectDir = reflect(-lightDir, normal);
+			float spec = powf(fmaxf(dot(viewDir, reflectDir), 0.0f), 32.0f) * 8.0f;
+			color += spec * g_env.LightColor;
+		}
+	}
+	return color;
+}
+
 __device__ float3 Tonemap(float3 color)
 {
 	float3 tonemappedColor = color / (color + make_float3(1.0f));
@@ -215,22 +272,14 @@ __global__ void screenDispatch(float3 origin, float3 camera_fwd, float3 camera_u
 	int x = blockIdx.x * blockDim.x + threadIdx.x;
 	int y = blockIdx.y * blockDim.y + threadIdx.y;
 
-	if (ENABLE_CHECKERBOARD_RENDER) {
-		y *= 2;
-		if ((x & 1) == 0) {
-			y += 1;
-		}
-		if ((dFrameInfo.FrameNumber & 1u) == 0) {
-			y += 1;
-		}
-	}
+	y = checkerboardRow(x, y);
 
 	if (x >= dFrameInfo.Resolution.x || y >= dFrameInfo.Resolution.y) return;
 
 	int screen_width = dFrameInfo.Resolution.x;
 	int screen_height = dFrameInfo.Resolution.y;
 
-	float2 uv = make_float2(x / (float)screen_width, y / (float)screen_height);
+	float2 uv = make_float2((x + 0.5f) / (float)screen_width, (y + 0.5f) / (float)screen_height);
 #ifdef ORTHO
 	float3 ray_dir;
 	getRayDirectionOrtho(camera_fwd, camera_up, camera_right, uv, dFrameInfo.OrthoSize, origin, ray_dir, origin);
@@ -285,8 +334,7 @@ __global__ void screenDispatch(float3 origin, float3 camera_fwd, float3 camera_u
 	}
 	else
 	{
-		setPixelColor(screen_texture, screen_width, screen_height, x, y,
-			make_float3(ray_dir.x, ray_dir.y, ray_dir.z));
+		setPixelColor(screen_texture, screen_width, screen_height, x, y, skyColor(ray_dir));
 	}
 
 #ifdef DEBUG_VIEW
@@ -308,17 +356,13 @@ __global__ void screenDispatchFast(float3 origin, float3 camera_fwd, float3 came
 	int x = blockIdx.x * blockDim.x + threadIdx.x;
 	int y = blockIdx.y * blockDim.y + threadIdx.y;
 
-	if (ENABLE_CHECKERBOARD_RENDER) {
-		y *= 2;
-		if ((x & 1) == 0) y += 1;
-		if ((dFrameInfo.FrameNumber & 1u) == 0) y += 1;
-	}
+	y = checkerboardRow(x, y);
 
 	if (x >= dFrameInfo.Resolution.x || y >= dFrameInfo.Resolution.y) return;
 
 	const int screen_width  = dFrameInfo.Resolution.x;
 	const int screen_height = dFrameInfo.Resolution.y;
-	float2 uv = make_float2(x / (float)screen_width, y / (float)screen_height);
+	float2 uv = make_float2((x + 0.5f) / (float)screen_width, (y + 0.5f) / (float)screen_height);
 
 #ifdef ORTHO
 	float3 ray_dir;
@@ -350,50 +394,53 @@ __global__ void screenDispatchFast(float3 origin, float3 camera_fwd, float3 came
 		//	setPixelColor(screen_texture, screen_width, screen_height, x, y, make_float3(dist * 0.01f, 0, 0));
 		setPixelColor(screen_texture, screen_width, screen_height, x, y, make_float3(normal.x, normal.y, normal.z));
 #else
-		int color_steps = 0;
-		float3 color = calculateColor(origin, normal, hitPos, chunks,
-			/*chunksData=*/nullptr, /*bounds=*/nullptr, factor, color_steps);
+		float3 color = shadeFast(origin, normal, hitPos, chunks[0], bricks, distField, factor);
 		color = Tonemap(color);
 		setPixelColor(screen_texture, screen_width, screen_height, x, y, make_float3(color.x, color.y, color.z));
 #endif
 	}
 	else
 	{
-		setPixelColor(screen_texture, screen_width, screen_height, x, y,
-			make_float3(ray_dir.x, ray_dir.y, ray_dir.z));
+		setPixelColor(screen_texture, screen_width, screen_height, x, y, skyColor(ray_dir));
 	}
 
 #ifdef DEBUG_VIEW
 	//if (x < screen_width>>1 && y > screen_height>>1)
-	setPixelColor(screen_texture, screen_width, screen_height, x, y, make_float3(steps / 256.0f, 0, 0));
+	//setPixelColor(screen_texture, screen_width, screen_height, x, y, make_float3(steps / 256.0f, 0, 0));
 	//setPixelColor(screen_texture, screen_width, screen_height, x, y, make_float3(normal.x, normal.y, normal.z));
 #endif
 }
 
 #include "Logger.h"
 void Graphics::RenderScreenFast(VoxelRaytracer3D* rt, uint32_t screen_width, uint32_t screen_height,
-	void* d_screen_texture, float3 origin, float3 camera_fwd, float3 camera_up,
-	float3 camera_right)
+	void* d_screen_texture, double origin_x, double origin_y, double origin_z,
+	float3 camera_fwd, float3 camera_up, float3 camera_right)
 {
 	hFrameInfo.Resolution = make_uint2(screen_width, screen_height);
-	
 
+	float3 origin;
 	if (floatingOriginEnabled) {
-		Logger::getInstance().write("Camera Position", std::to_string(origin.x) + ", " + std::to_string(origin.y) + ", " + std::to_string(origin.z));
-		int3 offset = floatingOriginVoxelOffset(origin);
+		double wrappedX, wrappedY, wrappedZ;
+		long long offX, offY, offZ;
+		splitFloatingOrigin(origin_x, minFloatingOriginBounds.x, maxFloatingOriginBounds.x, wrappedX, offX);
+		splitFloatingOrigin(origin_y, minFloatingOriginBounds.y, maxFloatingOriginBounds.y, wrappedY, offY);
+		splitFloatingOrigin(origin_z, minFloatingOriginBounds.z, maxFloatingOriginBounds.z, wrappedZ, offZ);
+		const int3 offset = make_int3(static_cast<int>(offX), static_cast<int>(offY), static_cast<int>(offZ));
 		GetGlobalRegistry().set("brickVoxelIndexOffset", offset);
-		origin = floatingOrigin(origin);
+		origin = make_float3(static_cast<float>(wrappedX), static_cast<float>(wrappedY), static_cast<float>(wrappedZ));
+		Logger::getInstance().write("Camera Position", std::to_string(origin_x) + ", " + std::to_string(origin_y) + ", " + std::to_string(origin_z));
 		Logger::getInstance().write("World offset", std::to_string(offset.x) + ", " + std::to_string(offset.y) + ", " + std::to_string(offset.z));
 	}
+	else {
+		origin = make_float3(static_cast<float>(origin_x), static_cast<float>(origin_y), static_cast<float>(origin_z));
+		GetGlobalRegistry().set("brickVoxelIndexOffset", make_int3(0, 0, 0));
+	}
 
-	//Logger::getInstance().write(1, std::to_string(origin.x) + ", " + std::to_string(origin.y) + ", " + std::to_string(origin.z));
-
-	int3 offset = make_int3(0, 0, 0);
 	GetGlobalRegistry()
 		.set("dFrameInfo", hFrameInfo);
 
 	uint32_t dispatch_h = screen_height;
-	if (ENABLE_CHECKERBOARD_RENDER) dispatch_h >>= 1;
+	if (ENABLE_CHECKERBOARD_RENDER) dispatch_h = (screen_height + 1u) >> 1;
 
 	dim3 blockSize(16, 16, 1);
 	dim3 numBlocks((screen_width  + blockSize.x - 1) / blockSize.x,
@@ -430,12 +477,11 @@ void Graphics::RenderScreen(VoxelRaytracer3D* rt, uint32_t screen_width, uint32_
 	float3 camera_right)
 {
 	hFrameInfo.Resolution = make_uint2(screen_width, screen_height);
-	int3 offset = make_int3(0, 0, 0);
 	GetGlobalRegistry()
 		.set("dFrameInfo", hFrameInfo);
 
 	if (ENABLE_CHECKERBOARD_RENDER) {
-		screen_height = screen_height >> 1;
+		screen_height = (screen_height + 1u) >> 1;
 	}
 
 	dim3 blockSize(16, 16, 1);

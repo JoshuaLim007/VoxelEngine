@@ -51,14 +51,21 @@ bool Renderer::Render(double& frameTime)
 {
     auto t0 = std::chrono::high_resolution_clock::now();
 
-    bool quit = false;
-    void *pixels;
+    void *pixels = nullptr;
     int pitch = 0;
-    SDL_LockTexture(tex, NULL, &pixels, &pitch);
+    if (SDL_LockTexture(tex, NULL, &pixels, &pitch) != 0 || pixels == nullptr)
+    {
+        auto t1 = std::chrono::high_resolution_clock::now();
+        auto td = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count() / (1000.0 * 1000.0);
+        lastFrameTime = td;
+        frameTime = lastFrameTime;
+        return !closing;
+    }
     CallbackData data{};
     data.deltaTime = lastFrameTime;
     data.renderer = this;
     data.pixels = reinterpret_cast<PixelData *>(pixels);
+    data.pitch = pitch;
     for (auto &callback : callbacks)
     {
         callback(data);

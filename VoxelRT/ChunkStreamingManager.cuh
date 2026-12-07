@@ -35,6 +35,7 @@
 // ============================================================
 
 #include <atomic>
+#include <cstdint>
 #include <condition_variable>
 #include <list>
 #include <memory>
@@ -85,23 +86,23 @@ constexpr uint32_t BRICKS_PER_SC        = SC_BRICK_DIM * SC_BRICK_DIM * SC_BRICK
 constexpr uint32_t MAX_POOL_BRICKS       =
     WORLD_SC_X * WORLD_SC_Y * WORLD_SC_Z * BRICKS_PER_SC;
 
-// Camera-relative render distance in world voxels.
-// Scheduling/filtering is done in super-chunk coordinates derived from this.
-constexpr float    STREAM_LOAD_RADIUS = 1024;
-constexpr int      STREAM_RENDER_RADIUS_SC =
-    static_cast<int>(STREAM_LOAD_RADIUS / static_cast<float>(SC_VOXEL_DIM));
+//// Camera-relative render distance in world voxels.
+//// Scheduling/filtering is done in super-chunk coordinates derived from this.
+//constexpr float    STREAM_LOAD_RADIUS = 1024;
+//constexpr int      STREAM_RENDER_RADIUS_SC =
+//    static_cast<int>(STREAM_LOAD_RADIUS / static_cast<float>(SC_VOXEL_DIM));
 
 // Maximum count of in-flight chunk build requests (queued + currently building).
 constexpr uint32_t MAX_QUEUED_CHUNKS     = 128;
 
 // Background worker threads for chunk generation.
 // Uses hardware_concurrency - 1 (capped), or at least 1.
-constexpr uint32_t MAX_WORKER_THREADS    = 4;
+constexpr uint32_t MAX_WORKER_THREADS    = 8;
 
 // ============================================================
 // Structs
 // ============================================================
-#define ChunkKeyType uint16_t
+using ChunkKeyType = int32_t;
 struct ChunkKey {
     ChunkKeyType x, y, z;
     bool operator==(const ChunkKey& o) const {
@@ -159,7 +160,8 @@ public:
     void Init(VoxelRaytracer3D* raytracer, uint32_t brick_words);
 
     // Call once per frame: schedules loads based on camera state.
-    void UpdateCamera(float3 cam_pos, float3 cam_fwd);
+    // Camera position is double so chunk selection stays exact after a long flight.
+    void UpdateCamera(double cam_x, double cam_y, double cam_z, float3 cam_fwd);
 
     // Call once per frame: integrates all completed chunks into the GPU pool.
     // Completed chunks outside render distance are dropped immediately.
@@ -169,7 +171,7 @@ public:
     // Blocking helper: processes uploads in a tight loop until at least
     // min_chunks SCs near cam_pos are loaded.  Call before entering the
     // render loop to avoid showing an empty world on startup.
-    void WaitForInitialChunks(VoxelRaytracer3D* raytracer, float3 cam_pos, int min_chunks);
+    void WaitForInitialChunks(VoxelRaytracer3D* raytracer, double cam_x, double cam_y, double cam_z, int min_chunks);
 
     // GPU resource accessors (pointers remain valid for lifetime of manager)
     uint32_t* GetGPUBrickData()    const { return d_pool_data_;    }
@@ -189,6 +191,9 @@ private:
     void IntegrateResult(const ChunkBuildResult& result);
     void EvictChunk(const ChunkKey& key);
     void UploadGPUState();
+    void WaitForPinnedCopies();
+    void InvalidateDistanceField();
+    uint32_t PhysicalSuperChunkIndex(const ChunkKey& key) const;
     bool IsWithinRenderDistance(const ChunkKey& key, const ChunkKey& cam_sc) const;
     bool IsWithinStreamBounds(const ChunkKey& key, const ChunkKey& cam_sc) const;
     bool IsBuildCancelled(const ChunkKey& key);
@@ -247,6 +252,9 @@ private:
     mutable std::mutex   occ_mutex_;
 
     bool gpu_state_dirty_ = false;
+    // True after cudaMemcpyAsync of the pinned shadows until the copy completes.
+    // The next CPU write to those buffers must wait, or the DMA reads torn data.
+    bool pinned_copy_pending_ = false;
 
     // ---- Slot allocator ----
     std::list<FreeRange>  free_ranges_;

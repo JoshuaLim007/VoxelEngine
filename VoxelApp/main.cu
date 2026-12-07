@@ -31,14 +31,15 @@ int main()
     streamingMgr.Init(raytracer, brick_words);
 
     void *d_pixels;
-    float3 cam_pos     = {0, 400, 0};
+    struct CamPos { double x, y, z; };
+    CamPos cam_pos{2048.0, 400.0, 2048.0};
     float3 cam_up      = {0, 1, 0};
     float3 cam_right   = {1, 0, 0};
     float3 cam_forward = {0, 0, 1};
     float3 cam_eular   = {0, 0, 0};
 
     // Block until enough chunks around the camera are loaded to show something
-    streamingMgr.WaitForInitialChunks(raytracer, cam_pos, /*min_chunks=*/4);
+    streamingMgr.WaitForInitialChunks(raytracer, cam_pos.x, cam_pos.y, cam_pos.z, /*min_chunks=*/4);
 
     GPUDDA::Graphics::Environment env{};
     env.LightDirection = {1, 1, 1};
@@ -78,6 +79,7 @@ int main()
                 if (e.button.button == SDL_BUTTON_LEFT)
                 {
                     clicking = true;
+                    SDL_SetRelativeMouseMode(SDL_TRUE);
                 }
             }
             if (e.type == SDL_MOUSEBUTTONUP)
@@ -85,69 +87,77 @@ int main()
                 if (e.button.button == SDL_BUTTON_LEFT)
                 {
                     clicking = false;
+                    SDL_SetRelativeMouseMode(SDL_FALSE);
                 }
+            }
+            if (e.type == SDL_MOUSEMOTION && clicking)
+            {
+                // Screen Y grows downward. Positive pitch looks up, so mouse-down
+                // must decrease pitch. Relative motion keeps turning at the window edge.
+                cam_eular.x -= e.motion.yrel * 0.004f;
+                cam_eular.y += e.motion.xrel * 0.004f;
+                constexpr float kPitchLimit = 1.55334306f; // just under 90 degrees
+                if (cam_eular.x > kPitchLimit) cam_eular.x = kPitchLimit;
+                if (cam_eular.x < -kPitchLimit) cam_eular.x = -kPitchLimit;
             }
         }
         keyboard.update();
 
-        float cam_speed = 0.2;
-        const Uint8 *currentKeyStates = SDL_GetKeyboardState(NULL);
-        // shift
+        // 0.2 voxels/frame at 60 fps, scaled by the previous frame so speed
+        // does not change with the frame rate. Clamp hitches.
+        double dt = data.deltaTime;
+        if (dt < 0.0) dt = 0.0;
+        if (dt > 0.1) dt = 0.1;
+        double cam_speed = 0.2 * (dt * 60.0);
         if (keyboard.held(SDL_SCANCODE_LSHIFT))
         {
-            cam_speed *= 10;
+            cam_speed *= 10.0;
         }
         
         if (keyboard.held(SDL_SCANCODE_W))
         {
-            cam_pos += cam_forward * cam_speed;
+            cam_pos.x += cam_forward.x * cam_speed;
+            cam_pos.y += cam_forward.y * cam_speed;
+            cam_pos.z += cam_forward.z * cam_speed;
         }
         if (keyboard.held(SDL_SCANCODE_S))
         {
-            cam_pos -= cam_forward * cam_speed;
+            cam_pos.x -= cam_forward.x * cam_speed;
+            cam_pos.y -= cam_forward.y * cam_speed;
+            cam_pos.z -= cam_forward.z * cam_speed;
         }
 
         if (keyboard.held(SDL_SCANCODE_A))
         {
-            cam_pos -= cam_right * cam_speed;
+            cam_pos.x -= cam_right.x * cam_speed;
+            cam_pos.y -= cam_right.y * cam_speed;
+            cam_pos.z -= cam_right.z * cam_speed;
         }
         if (keyboard.held(SDL_SCANCODE_D))
         {
-            cam_pos += cam_right * cam_speed;
+            cam_pos.x += cam_right.x * cam_speed;
+            cam_pos.y += cam_right.y * cam_speed;
+            cam_pos.z += cam_right.z * cam_speed;
         }
         if (keyboard.held(SDL_SCANCODE_Q))
         {
-            cam_pos -= make_float3(0,1,0) * cam_speed;
+            cam_pos.y -= cam_speed;
         }
         if (keyboard.held(SDL_SCANCODE_E))
         {
-            cam_pos += make_float3(0, 1, 0) * cam_speed;
+            cam_pos.y += cam_speed;
         }
 
         //std::cout << "Cam pos: " << cam_pos.x << ", " << cam_pos.y << ", " << cam_pos.z << std::endl;
         //std::cout << "Cam eular: " << cam_eular.x << ", " << cam_eular.y << ", " << cam_eular.z << std::endl;
 
-        static int last_x = 0, last_y = 0;
-        int x, y;
-        SDL_GetMouseState(&x, &y);
-        if (clicking)
-        {
-            // mouse movement
-            int dx = x - last_x;
-            int dy = y - last_y;
-            cam_eular.x += dy * 0.004f;
-            cam_eular.y += dx * 0.004f;
-        }
-        last_x = x;
-        last_y = y;
-
-        //std::cout << "Cam Forward: " << cam_forward.x << ", " << cam_forward.y << ", " << cam_forward.z << std::endl;
-
         GPUDDA::Graphics::GetDirections(cam_eular, &cam_forward, &cam_up, &cam_right);
-        streamingMgr.UpdateCamera(cam_pos, cam_forward);
+        streamingMgr.UpdateCamera(cam_pos.x, cam_pos.y, cam_pos.z, cam_forward);
         streamingMgr.FlushUploads(raytracer);
-        GPUDDA::Graphics::RenderScreenFast(raytracer, width, height, d_pixels, cam_pos, cam_forward, cam_up, cam_right);
-        cudaMemcpy(data.pixels, d_pixels, width * height * sizeof(PixelData), cudaMemcpyDeviceToHost);
+        GPUDDA::Graphics::RenderScreenFast(raytracer, width, height, d_pixels, cam_pos.x, cam_pos.y, cam_pos.z, cam_forward, cam_up, cam_right);
+        const int rowBytes = static_cast<int>(width * sizeof(PixelData));
+        const int dstPitch = data.pitch > 0 ? data.pitch : rowBytes;
+        cudaMemcpy2D(data.pixels, dstPitch, d_pixels, rowBytes, rowBytes, height, cudaMemcpyDeviceToHost);
     });
 
     bool running = true;
@@ -157,7 +167,7 @@ int main()
 		double frameTime = 0.0f;
         running = renderer.Render(frameTime);
 		Logger::getInstance().write("Frame time", std::to_string(frameTime * 1000.0f) + " ms");
-		Logger::getInstance().write("FPS", std::to_string(1.0f / frameTime));
+		Logger::getInstance().write("FPS", frameTime > 0.0 ? std::to_string(1.0 / frameTime) : std::string("0"));
         Logger::getInstance().update();
     }
     cudaFree(d_pixels);

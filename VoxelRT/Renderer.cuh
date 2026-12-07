@@ -10,7 +10,7 @@
 #include "VolumeRaytracer.cuh"
 #include "VariableRegistry.h"
 
-#define DEBUG_VIEW
+//#define DEBUG_VIEW
 //#define ORTHO
 
 #define CUDA_SAFE_CALL(x) { \
@@ -58,12 +58,16 @@ namespace GPUDDA
 			float3 camera_right);
 
 		// Optimised path: uses BrickPool + distance-field skipping
+		// origin_* is the absolute camera position. Floating-origin wrapping is applied
+		// in double precision so the value passed into the kernel stays small.
 		void RenderScreenFast(
 			VoxelRaytracer3D* rt,
 			uint32_t screen_width,
 			uint32_t screen_height,
 			void* d_screen_texture,
-			float3 origin,
+			double origin_x,
+			double origin_y,
+			double origin_z,
 			float3 camera_fwd,
 			float3 camera_up,
 			float3 camera_right);

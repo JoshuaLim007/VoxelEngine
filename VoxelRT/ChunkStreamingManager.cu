@@ -169,6 +169,7 @@ void ChunkStreamingManager::Init(VoxelRaytracer3D* raytracer, uint32_t brick_wor
     cudaMalloc(reinterpret_cast<void**>(&d_pool_data_),     pool_bytes);
     cudaMalloc(reinterpret_cast<void**>(&d_brick_indices_), indices_bytes);
     cudaMalloc(reinterpret_cast<void**>(&d_brick_bounds_),  bounds_bytes);
+    cudaMemset(d_brick_bounds_, 0, bounds_bytes);
     cudaMalloc(reinterpret_cast<void**>(&d_dist_field_),    df_bytes);
     cudaMalloc(reinterpret_cast<void**>(&d_lowres_bits_),   lr_bits_bytes);
 
@@ -252,17 +253,49 @@ bool ChunkStreamingManager::IsWithinStreamBounds(const ChunkKey& key, const Chun
 }
 
 // ============================================================
-void ChunkStreamingManager::UpdateCamera(float3 cam_pos, float3 cam_fwd) {
-    (void)cam_fwd;
+void ChunkStreamingManager::WaitForPinnedCopies() {
+    if (!pinned_copy_pending_) return;
+    cudaStreamSynchronize(0);
+    pinned_copy_pending_ = false;
+}
 
-    // Camera super-chunk position
+void ChunkStreamingManager::InvalidateDistanceField() {
+    // Drop any field built from older occupancy, and stop the tracer from
+    // skipping until a rebuild that includes this edit is uploaded.
+    {
+        std::lock_guard<std::mutex> lk(df_mutex_);
+        df_rebuild_requested_ = true;
+        df_result_ready_ = false;
+    }
+    if (pin_dist_field_)
+        std::fill(pin_dist_field_, pin_dist_field_ + LR_TOTAL, static_cast<uint8_t>(1));
+    df_cv_.notify_one();
+}
+
+uint32_t ChunkStreamingManager::PhysicalSuperChunkIndex(const ChunkKey& key) const {
+    const auto phys = virtualMap.GetPhysicalSlot({
+        static_cast<int>(key.x),
+        static_cast<int>(key.y),
+        static_cast<int>(key.z)});
+    return static_cast<uint32_t>(phys[0])
+        + static_cast<uint32_t>(phys[1]) * WORLD_SC_X
+        + static_cast<uint32_t>(phys[2]) * WORLD_SC_X * WORLD_SC_Y;
+}
+
+void ChunkStreamingManager::UpdateCamera(double cam_x, double cam_y, double cam_z, float3 cam_fwd) {
+    (void)cam_fwd;
+    WaitForPinnedCopies();
+
+    // Camera super-chunk position. floor, not trunc, so negative coordinates
+    // fall in the chunk that actually contains them.
 	const int half_sc_x = static_cast<int>(WORLD_SC_X / 2);
 	const int half_sc_y = static_cast<int>(WORLD_SC_Y / 2);
 	const int half_sc_z = static_cast<int>(WORLD_SC_Z / 2);
+    const double sc_scale = static_cast<double>(SC_VOXEL_DIM);
 
-    const int sc_cx = half_sc_x + static_cast<int>(cam_pos.x / SC_VOXEL_DIM);
-    const int sc_cy = half_sc_y + static_cast<int>(cam_pos.y / SC_VOXEL_DIM);
-    const int sc_cz = half_sc_z + static_cast<int>(cam_pos.z / SC_VOXEL_DIM);
+    const int sc_cx = half_sc_x + static_cast<int>(std::floor(cam_x / sc_scale));
+    const int sc_cy = half_sc_y + static_cast<int>(std::floor(cam_y / sc_scale));
+    const int sc_cz = half_sc_z + static_cast<int>(std::floor(cam_z / sc_scale));
 	Logger::getInstance().write("Streaming Camera", "Camera SC: (", sc_cx, ", ", sc_cy, ", ", sc_cz, ")");
     Logger::getInstance().write("Streaming", "Loaded: ", loaded_.size(), ", Building: ", building_.size(), ", In-flight: ", in_flight_.size(), ", Queued: ", build_queue_.size());
 
@@ -310,7 +343,7 @@ void ChunkStreamingManager::UpdateCamera(float3 cam_pos, float3 cam_fwd) {
     }
 
     // Candidate SCs within render distance, sorted by policy score
-    const int sc_radius = STREAM_RENDER_RADIUS_SC;
+    //const int sc_radius = STREAM_RENDER_RADIUS_SC;
 
     std::vector<BuildRequest> candidates;
     for (int dz = -half_sc_z; dz < half_sc_z; ++dz) {
@@ -422,6 +455,7 @@ void ChunkStreamingManager::UpdateCamera(float3 cam_pos, float3 cam_fwd) {
 
 // ============================================================
 bool ChunkStreamingManager::FlushUploads(VoxelRaytracer3D* /*raytracer*/) {
+    WaitForPinnedCopies();
     // Drain all completed chunk builds from the upload queue.
     // Completed chunks that are now out of render distance are dropped.
     std::vector<ChunkBuildResult> results;
@@ -463,12 +497,12 @@ bool ChunkStreamingManager::FlushUploads(VoxelRaytracer3D* /*raytracer*/) {
 
 // ============================================================
 void ChunkStreamingManager::WaitForInitialChunks(VoxelRaytracer3D* raytracer,
-                                                  float3 cam_pos, int min_chunks) {
+                                                  double cam_x, double cam_y, double cam_z, int min_chunks) {
     std::cout << "[Streaming] Waiting for " << min_chunks << " initial chunks...\n";
     while (static_cast<int>(loaded_.size()) < min_chunks) {
-        UpdateCamera(cam_pos, {0.f, 0.f, 1.f});
+        UpdateCamera(cam_x, cam_y, cam_z, {0.f, 0.f, 1.f});
         FlushUploads(raytracer);
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
     }
     std::cout << "[Streaming] " << loaded_.size() << " chunks loaded.\n";
 }
@@ -534,10 +568,11 @@ ChunkBuildResult ChunkStreamingManager::BuildChunk(const ChunkKey& key) {
         return result;
     }
 
-    // World-space voxel origin of this super-chunk
-    const uint32_t wx0 = key.x * SC_VOXEL_DIM;
-    const uint32_t wy0 = key.y * SC_VOXEL_DIM;
-    const uint32_t wz0 = key.z * SC_VOXEL_DIM;
+    // World-space voxel origin of this super-chunk.
+    // Signed: a negative chunk key must not wrap through uint32.
+    const int64_t wx0 = static_cast<int64_t>(key.x) * static_cast<int64_t>(SC_VOXEL_DIM);
+    const int64_t wy0 = static_cast<int64_t>(key.y) * static_cast<int64_t>(SC_VOXEL_DIM);
+    const int64_t wz0 = static_cast<int64_t>(key.z) * static_cast<int64_t>(SC_VOXEL_DIM);
 
     // Precompute 2D height map for the SC's XZ footprint (256x256 values)
     // stored as heights[sc_local_z * SC_VOXEL_DIM + sc_local_x]
@@ -551,8 +586,21 @@ ChunkBuildResult ChunkStreamingManager::BuildChunk(const ChunkKey& key) {
             return result;
         }
         for (uint32_t lx = 0; lx < SC_VOXEL_DIM; ++lx) {
-            const float wx = (wx0 + lx) * 0.001f;
-            const float wz = (wz0 + lz) * 0.001f;
+            const int64_t sample_x = wx0 + static_cast<int64_t>(lx);
+            const int64_t sample_z = wz0 + static_cast<int64_t>(lz);
+            // Keep the historical float scale near the origin so terrain is unchanged.
+            // Far from the origin, scale in double first — float32 can no longer
+            // represent neighboring voxels, which makes the heightfield swim.
+            float wx, wz;
+            constexpr int64_t kExactFloat = 16777216;
+            if (sample_x >= -kExactFloat && sample_x <= kExactFloat &&
+                sample_z >= -kExactFloat && sample_z <= kExactFloat) {
+                wx = static_cast<float>(sample_x) * 0.001f;
+                wz = static_cast<float>(sample_z) * 0.001f;
+            } else {
+                wx = static_cast<float>(static_cast<double>(sample_x) * 0.001);
+                wz = static_cast<float>(static_cast<double>(sample_z) * 0.001);
+            }
             // Match PopulateVoxels exactly: noise at (fx, 0, fz)
             const float n = CPUNoise::repeaterPerlin(wx, 0.f, wz, 1.f,
                                                      0x71889283, 32, 2.f, 0.5f);
@@ -576,9 +624,7 @@ ChunkBuildResult ChunkStreamingManager::BuildChunk(const ChunkKey& key) {
                     lbx + lby * SC_BRICK_DIM + lbz * SC_BRICK_DIM * SC_BRICK_DIM;
 
                 // World-space voxel origin of this brick
-                const uint32_t bwx = wx0 + lbx * STREAM_BRICK_DIM;
-                const uint32_t bwy = wy0 + lby * STREAM_BRICK_DIM;
-                const uint32_t bwz = wz0 + lbz * STREAM_BRICK_DIM;
+                const int64_t bwy = wy0 + static_cast<int64_t>(lby) * STREAM_BRICK_DIM;
 
                 std::fill(brick_buf.begin(), brick_buf.end(), 0u);
                 bool any = false;
@@ -590,10 +636,10 @@ ChunkBuildResult ChunkStreamingManager::BuildChunk(const ChunkKey& key) {
                         const uint32_t lz = lbz * STREAM_BRICK_DIM + dvz;
                         const float* hrow = heights.data() + lz * SC_VOXEL_DIM
                                             + lbx * STREAM_BRICK_DIM;
-                        const float world_y = static_cast<float>(bwy + dvy);
+                        const double world_y = static_cast<double>(bwy + static_cast<int64_t>(dvy));
 
                         for (uint32_t dvx = 0; dvx < STREAM_BRICK_DIM; ++dvx) {
-                            if (world_y <= hrow[dvx]) {
+                            if (world_y <= static_cast<double>(hrow[dvx])) {
                                 const uint32_t lo = GetSampleIndex(
                                     dvx, dvy, dvz,
                                     STREAM_BRICK_DIM, STREAM_BRICK_DIM);
@@ -700,20 +746,12 @@ void ChunkStreamingManager::IntegrateResult(const ChunkBuildResult& result) {
             }
         }
 
-        const uint32_t sc_idx =
-            result.key.x + result.key.y * WORLD_SC_X + result.key.z * WORLD_SC_X * WORLD_SC_Y;
-        cpu_sc_loaded_[sc_idx] = true;
+        cpu_sc_loaded_[PhysicalSuperChunkIndex(result.key)] = true;
     }
 
     loaded_[result.key] = {base_slot, occupied};
     gpu_state_dirty_     = true;
-
-    // Signal the background DF thread to rebuild with fresh occupancy data
-    {
-        std::lock_guard<std::mutex> lk(df_mutex_);
-        df_rebuild_requested_ = true;
-    }
-    df_cv_.notify_one();
+    InvalidateDistanceField();
 }
 
 // ============================================================
@@ -745,20 +783,12 @@ void ChunkStreamingManager::EvictChunk(const ChunkKey& key) {
             }
         }
 
-        const uint32_t sc_idx =
-            key.x + key.y * WORLD_SC_X + key.z * WORLD_SC_X * WORLD_SC_Y;
-        cpu_sc_loaded_[sc_idx] = false;
+        cpu_sc_loaded_[PhysicalSuperChunkIndex(key)] = false;
     }
 
     loaded_.erase(it);
     gpu_state_dirty_ = true;
-
-    // Signal the background DF thread
-    {
-        std::lock_guard<std::mutex> lk(df_mutex_);
-        df_rebuild_requested_ = true;
-    }
-    df_cv_.notify_one();
+    InvalidateDistanceField();
 }
 
 // ============================================================
@@ -784,6 +814,7 @@ void ChunkStreamingManager::UploadGPUState() {
                     LR_TOTAL  * sizeof(uint8_t),  cudaMemcpyHostToDevice, 0);
     cudaMemcpyAsync(d_lowres_bits_,   pin_lr_bits_,
                     lr_words_ * sizeof(uint32_t), cudaMemcpyHostToDevice, 0);
+    pinned_copy_pending_ = true;
 }
 
 // ============================================================
@@ -813,13 +844,15 @@ void ChunkStreamingManager::DFThread() {
             loaded_snap = cpu_sc_loaded_;   // 512-entry copy
         }
 
-        // BFS with no locks held
         std::vector<uint8_t> new_df;
         BuildDFFromSnapshot(occ_snap, loaded_snap, new_df);
 
-        // Publish result
+        // Publish only if occupancy did not change while this field was built.
+        // Otherwise the tracer would skip through voxels the snapshot missed.
         {
             std::lock_guard<std::mutex> lk(df_mutex_);
+            if (df_rebuild_requested_ || df_shutdown_.load(std::memory_order_relaxed))
+                continue;
             df_result_       = std::move(new_df);
             df_result_ready_ = true;
         }
@@ -836,68 +869,69 @@ void ChunkStreamingManager::BuildDFFromSnapshot(
     const std::vector<bool>&    loaded,
     std::vector<uint8_t>&       out)
 {
+    // Exact Chebyshev distance on the same topology the tracer walks:
+    // X and Z wrap (sliding window stored in a fixed grid), Y does not.
+    // Unloaded super-chunks are seeds so a ray cannot skip across them into
+    // loaded terrain; their stored distance is then set to 1 so the DDA
+    // steps through unknown space one cell at a time.
     out.assign(LR_TOTAL, 255u);
-    for (uint32_t i = 0; i < LR_TOTAL; ++i) {
-        if (occ[i]) out[i] = 0u;
-    }
+    struct Cell { uint16_t x, y, z; };
+    std::vector<Cell> queue;
+    queue.reserve(LR_TOTAL / 8 + 1);
 
-    auto getDF = [&](int x, int y, int z) -> uint8_t {
-        if (x < 0 || y < 0 || z < 0 ||
-            static_cast<uint32_t>(x) >= LR_DIM_X ||
-            static_cast<uint32_t>(y) >= LR_DIM_Y ||
-            static_cast<uint32_t>(z) >= LR_DIM_Z) return 255u;
-        return out[GetSampleIndex(x, y, z, LR_DIM_X, LR_DIM_Y)];
+    auto scIndex = [](int x, int y, int z) -> uint32_t {
+        const uint32_t sc_x = static_cast<uint32_t>(x) / SC_BRICK_DIM;
+        const uint32_t sc_y = static_cast<uint32_t>(y) / SC_BRICK_DIM;
+        const uint32_t sc_z = static_cast<uint32_t>(z) / SC_BRICK_DIM;
+        return sc_x + sc_y * WORLD_SC_X + sc_z * WORLD_SC_X * WORLD_SC_Y;
     };
 
-    for (int pass = 0; pass < 3; ++pass) {
-        // Forward sweep
-        for (int z = 0; z < static_cast<int>(LR_DIM_Z); ++z)
-        for (int y = 0; y < static_cast<int>(LR_DIM_Y); ++y)
-        for (int x = 0; x < static_cast<int>(LR_DIM_X); ++x) {
-            const uint32_t idx = GetSampleIndex(x, y, z, LR_DIM_X, LR_DIM_Y);
-            if (out[idx] == 0u) continue;
-            uint8_t best = 255u;
-            for (int dz=-1; dz<=1; ++dz)
-            for (int dy=-1; dy<=1; ++dy)
-            for (int dx=-1; dx<=1; ++dx) {
-                if (!dx && !dy && !dz) continue;
-                const uint8_t n = getDF(x+dx, y+dy, z+dz);
-                if (n < 255u) best = std::min(best, static_cast<uint8_t>(n + 1u));
+    for (int z = 0; z < static_cast<int>(LR_DIM_Z); ++z) {
+        for (int y = 0; y < static_cast<int>(LR_DIM_Y); ++y) {
+            for (int x = 0; x < static_cast<int>(LR_DIM_X); ++x) {
+                const uint32_t idx = GetSampleIndex(x, y, z, LR_DIM_X, LR_DIM_Y);
+                if (occ[idx] || !loaded[scIndex(x, y, z)]) {
+                    out[idx] = 0u;
+                    queue.push_back({static_cast<uint16_t>(x), static_cast<uint16_t>(y), static_cast<uint16_t>(z)});
+                }
             }
-            if (best < out[idx]) out[idx] = best;
-        }
-        // Backward sweep
-        for (int z = static_cast<int>(LR_DIM_Z)-1; z >= 0; --z)
-        for (int y = static_cast<int>(LR_DIM_Y)-1; y >= 0; --y)
-        for (int x = static_cast<int>(LR_DIM_X)-1; x >= 0; --x) {
-            const uint32_t idx = GetSampleIndex(x, y, z, LR_DIM_X, LR_DIM_Y);
-            if (out[idx] == 0u) continue;
-            uint8_t best = 255u;
-            for (int dz=-1; dz<=1; ++dz)
-            for (int dy=-1; dy<=1; ++dy)
-            for (int dx=-1; dx<=1; ++dx) {
-                if (!dx && !dy && !dz) continue;
-                const uint8_t n = getDF(x+dx, y+dy, z+dz);
-                if (n < 255u) best = std::min(best, static_cast<uint8_t>(n + 1u));
-            }
-            if (best < out[idx]) out[idx] = best;
         }
     }
 
-    // Cap distance to 1 for bricks in unloaded SCs so the DDA cannot
-    // accidentally skip through unknown terrain.
-    for (int z = 0; z < static_cast<int>(LR_DIM_Z); ++z) {
-        const uint32_t sc_z = static_cast<uint32_t>(z) / SC_BRICK_DIM;
-        for (int y = 0; y < static_cast<int>(LR_DIM_Y); ++y) {
-            const uint32_t sc_y = static_cast<uint32_t>(y) / SC_BRICK_DIM;
-            for (int x = 0; x < static_cast<int>(LR_DIM_X); ++x) {
-                const uint32_t sc_x   = static_cast<uint32_t>(x) / SC_BRICK_DIM;
-                const uint32_t sc_idx = sc_x + sc_y * WORLD_SC_X
-                                      + sc_z * WORLD_SC_X * WORLD_SC_Y;
-                if (!loaded[sc_idx]) {
-                    const uint32_t idx = GetSampleIndex(x, y, z, LR_DIM_X, LR_DIM_Y);
-                    if (out[idx] > 1u) out[idx] = 1u;
+    for (size_t head = 0; head < queue.size(); ++head) {
+        const int x = queue[head].x;
+        const int y = queue[head].y;
+        const int z = queue[head].z;
+        const uint8_t base = out[GetSampleIndex(x, y, z, LR_DIM_X, LR_DIM_Y)];
+        if (base >= 254u) continue;
+        const uint8_t next = static_cast<uint8_t>(base + 1u);
+        for (int dz = -1; dz <= 1; ++dz) {
+            for (int dy = -1; dy <= 1; ++dy) {
+                const int ny = y + dy;
+                if (ny < 0 || ny >= static_cast<int>(LR_DIM_Y)) continue;
+                for (int dx = -1; dx <= 1; ++dx) {
+                    if (!dx && !dy && !dz) continue;
+                    int nx = x + dx;
+                    int nz = z + dz;
+                    nx %= static_cast<int>(LR_DIM_X);
+                    nz %= static_cast<int>(LR_DIM_Z);
+                    if (nx < 0) nx += static_cast<int>(LR_DIM_X);
+                    if (nz < 0) nz += static_cast<int>(LR_DIM_Z);
+                    const uint32_t ni = GetSampleIndex(nx, ny, nz, LR_DIM_X, LR_DIM_Y);
+                    if (out[ni] <= next) continue;
+                    out[ni] = next;
+                    queue.push_back({static_cast<uint16_t>(nx), static_cast<uint16_t>(ny), static_cast<uint16_t>(nz)});
                 }
+            }
+        }
+    }
+
+    for (int z = 0; z < static_cast<int>(LR_DIM_Z); ++z) {
+        for (int y = 0; y < static_cast<int>(LR_DIM_Y); ++y) {
+            for (int x = 0; x < static_cast<int>(LR_DIM_X); ++x) {
+                if (loaded[scIndex(x, y, z)]) continue;
+                const uint32_t idx = GetSampleIndex(x, y, z, LR_DIM_X, LR_DIM_Y);
+                out[idx] = 1u;
             }
         }
     }
@@ -914,12 +948,13 @@ float ChunkStreamingManager::ChunkPriority(const ChunkKey& camera_sc, const Chun
 }
 
 bool ChunkStreamingManager::IsWithinRenderDistance(const ChunkKey& key, const ChunkKey& cam_sc) const {
-    const int dx = std::abs(static_cast<int>(key.x) - static_cast<int>(cam_sc.x));
-    const int dz = std::abs(static_cast<int>(key.z) - static_cast<int>(cam_sc.z));
-    // Cylindrical inclusion in chunk space: radius is applied in XZ only.
-    const int dist2 = dx * dx + dz * dz;
-    const int radius2 = STREAM_RENDER_RADIUS_SC * STREAM_RENDER_RADIUS_SC;
-    return dist2 <= radius2;
+    //const int dx = std::abs(static_cast<int>(key.x) - static_cast<int>(cam_sc.x));
+    //const int dz = std::abs(static_cast<int>(key.z) - static_cast<int>(cam_sc.z));
+    //// Cylindrical inclusion in chunk space: radius is applied in XZ only.
+    //const int dist2 = dx * dx + dz * dz;
+    //const int radius2 = STREAM_RENDER_RADIUS_SC * STREAM_RENDER_RADIUS_SC;
+    //return dist2 <= radius2;
+    return false;
 }
 
 // ============================================================

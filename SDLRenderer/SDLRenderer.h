@@ -14,6 +14,7 @@ struct CallbackData
 {
     Renderer *renderer;
     PixelData *pixels;
+    int pitch = 0;
     double deltaTime;
 };
 class Renderer

@@ -600,6 +600,8 @@ namespace GPUDDA {
 
 		size_t max_count = low_res_cols * low_res_rows * low_res_slices;
 		size_t threads_count = std::thread::hardware_concurrency();
+		if (threads_count == 0)
+			threads_count = 1;
 		size_t count_per_thread = (max_count + threads_count - 1) / threads_count;
 		std::vector<std::thread> threads;
 		bool* temp = new bool[max_count] {};
@@ -659,11 +661,13 @@ namespace GPUDDA {
 		const uint32_t brick_words  = (brick_voxels + 31u) / 32u;
 
 		// ---- 1. Build occupancy + bricks in parallel ----
-		std::vector<bool>     occupied(totalChunks, false);
+		// uint8_t, not vector<bool>: the build below writes one entry per thread,
+		// and vector<bool> packs bits so those writes race.
+		std::vector<uint8_t>  occupied(totalChunks, 0);
 		// temporary: per-chunk bit data (only allocated for occupied chunks)
 		std::vector<std::vector<uint32_t>> tmp_bricks(totalChunks);
 
-		const size_t hwConc = std::thread::hardware_concurrency();
+		const size_t hwConc = std::max<size_t>(1, std::thread::hardware_concurrency());
 		const size_t cpt    = (totalChunks + hwConc - 1) / hwConc;
 
 		auto buildChunk = [&](size_t tid) {
@@ -692,7 +696,7 @@ namespace GPUDDA {
 						}
 					}
 				}
-				occupied[tI] = any;
+				occupied[tI] = any ? 1u : 0u;
 				if (any) tmp_bricks[tI] = std::move(words);
 			}
 		};
@@ -723,55 +727,42 @@ namespace GPUDDA {
 		low_res_buffer.dimensions[1] = (uint16_t)lH;
 		low_res_buffer.dimensions[2] = (uint16_t)lD;
 
-		// ---- 4. Compute Chebyshev distance field (BFS on CPU) ----
-		// df[i] = Chebyshev distance (clamped to 255) to nearest occupied cell.
-		// 0 = occupied, 1 = adjacent, …
+		// ---- 4. Exact Chebyshev distance (multi-source BFS) ----
+		// The raytracer indexes X/Z toroidally, so the field must too. A fixed
+		// number of raster sweeps both overestimates distance (rays skip solids)
+		// and ignores the wrap seam.
 		std::vector<uint8_t> dist_field(totalChunks, 255u);
-		// seed
-		for (size_t i = 0; i < totalChunks; ++i)
-			if (occupied[i]) dist_field[i] = 0;
-
-		// Multi-pass relaxation (6-connected Chebyshev via 26-connected sweep)
-		// Two forward+backward sweeps converge the Chebyshev DF.
-		auto getDF = [&](int x, int y, int z) -> uint8_t {
-			if (x < 0 || y < 0 || z < 0 || (size_t)x >= lW || (size_t)y >= lH || (size_t)z >= lD)
-				return 255;
-			return dist_field[GetSampleIndex(x, y, z, (uint32_t)lW, (uint32_t)lH)];
-		};
-
-		// 3 forward + 3 backward sweep passes
-		for (int pass = 0; pass < 3; ++pass) {
-			// forward
-			for (int z = 0; z < (int)lD; ++z)
-			for (int y = 0; y < (int)lH; ++y)
-			for (int x = 0; x < (int)lW; ++x) {
-				size_t idx = GetSampleIndex(x, y, z, (uint32_t)lW, (uint32_t)lH);
-				if (dist_field[idx] == 0) continue;
-				uint8_t best = 255;
-				for (int dz = -1; dz <= 1; ++dz)
-				for (int dy = -1; dy <= 1; ++dy)
-				for (int dx = -1; dx <= 1; ++dx) {
-					if (!dx && !dy && !dz) continue;
-					uint8_t n = getDF(x+dx, y+dy, z+dz);
-					if (n != 255) best = std::min(best, (uint8_t)(n + 1));
-				}
-				dist_field[idx] = std::min(dist_field[idx], best);
-			}
-			// backward
-			for (int z = (int)lD-1; z >= 0; --z)
-			for (int y = (int)lH-1; y >= 0; --y)
-			for (int x = (int)lW-1; x >= 0; --x) {
-				size_t idx = GetSampleIndex(x, y, z, (uint32_t)lW, (uint32_t)lH);
-				if (dist_field[idx] == 0) continue;
-				uint8_t best = 255;
-				for (int dz = -1; dz <= 1; ++dz)
-				for (int dy = -1; dy <= 1; ++dy)
-				for (int dx = -1; dx <= 1; ++dx) {
-					if (!dx && !dy && !dz) continue;
-					uint8_t n = getDF(x+dx, y+dy, z+dz);
-					if (n != 255) best = std::min(best, (uint8_t)(n + 1));
-				}
-				dist_field[idx] = std::min(dist_field[idx], best);
+		struct DFCell { uint16_t x, y, z; };
+		std::vector<DFCell> dfQueue;
+		dfQueue.reserve(totalChunks / 8 + 1);
+		for (int z = 0; z < (int)lD; ++z)
+		for (int y = 0; y < (int)lH; ++y)
+		for (int x = 0; x < (int)lW; ++x) {
+			const size_t idx = GetSampleIndex(x, y, z, (uint32_t)lW, (uint32_t)lH);
+			if (!occupied[idx]) continue;
+			dist_field[idx] = 0;
+			dfQueue.push_back({(uint16_t)x, (uint16_t)y, (uint16_t)z});
+		}
+		for (size_t head = 0; head < dfQueue.size(); ++head) {
+			const int x = dfQueue[head].x;
+			const int y = dfQueue[head].y;
+			const int z = dfQueue[head].z;
+			const uint8_t next = (uint8_t)(dist_field[GetSampleIndex(x, y, z, (uint32_t)lW, (uint32_t)lH)] + 1u);
+			if (next == 0) continue;
+			for (int dz = -1; dz <= 1; ++dz)
+			for (int dy = -1; dy <= 1; ++dy)
+			for (int dx = -1; dx <= 1; ++dx) {
+				if (!dx && !dy && !dz) continue;
+				int ny = y + dy;
+				if (ny < 0 || ny >= (int)lH) continue;
+				int nx = x + dx;
+				int nz = z + dz;
+				nx %= (int)lW; if (nx < 0) nx += (int)lW;
+				nz %= (int)lD; if (nz < 0) nz += (int)lD;
+				const size_t ni = GetSampleIndex(nx, ny, nz, (uint32_t)lW, (uint32_t)lH);
+				if (dist_field[ni] <= next) continue;
+				dist_field[ni] = next;
+				dfQueue.push_back({(uint16_t)nx, (uint16_t)ny, (uint16_t)nz});
 			}
 		}
 
