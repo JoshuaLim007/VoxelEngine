@@ -95,7 +95,7 @@ int main()
                 // Screen Y grows downward. Positive pitch looks up, so mouse-down
                 // must decrease pitch. Relative motion keeps turning at the window edge.
                 cam_eular.x -= e.motion.yrel * 0.004f;
-                cam_eular.y += e.motion.xrel * 0.004f;
+                cam_eular.y -= e.motion.xrel * 0.004f;
                 constexpr float kPitchLimit = 1.55334306f; // just under 90 degrees
                 if (cam_eular.x > kPitchLimit) cam_eular.x = kPitchLimit;
                 if (cam_eular.x < -kPitchLimit) cam_eular.x = -kPitchLimit;
