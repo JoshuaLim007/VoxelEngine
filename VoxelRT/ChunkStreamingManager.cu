@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <iostream>
@@ -14,118 +15,27 @@
 
 namespace GPUDDA {
 
-// ============================================================
-// CPU Perlin noise — exact port of cuda_noise.cuh functions.
-// repeaterPerlin() ignores its `seed` parameter (matching the
-// GPU implementation), so terrain is pixel-identical to the
-// GPU-generated world.
-// ============================================================
-namespace CPUNoise {
+namespace {
 
-inline unsigned int hash_fn(unsigned int seed) {
-    seed = (seed + 0x7ed55d16u) + (seed << 12);
-    seed = (seed ^ 0xc761c23cu) ^ (seed >> 19);
-    seed = (seed + 0x165667b1u) + (seed << 5);
-    seed = (seed + 0xd3a2646cu) ^ (seed << 9);
-    seed = (seed + 0xfd7046c5u) + (seed << 3);
-    seed = (seed ^ 0xb55a4f09u) ^ (seed >> 16);
-    return seed;
-}
+constexpr int kHalfX = static_cast<int>(WORLD_SC_X / 2);
+constexpr int kHalfY = static_cast<int>(WORLD_SC_Y / 2);
+constexpr int kHalfZ = static_cast<int>(WORLD_SC_Z / 2);
+constexpr int kWindow[3] = {static_cast<int>(WORLD_SC_X), static_cast<int>(WORLD_SC_Y), static_cast<int>(WORLD_SC_Z)};
+constexpr int kHalf[3] = {kHalfX, kHalfY, kHalfZ};
 
-inline float randomFloat(unsigned int seed) {
-    return static_cast<float>(hash_fn(seed)) / static_cast<float>(0xffffffffu);
-}
+constexpr std::chrono::milliseconds kDFCoalesce{150};
 
-inline unsigned int randomIntGrid(float x, float y, float z, float seed = 0.f) {
-    return hash_fn(static_cast<unsigned int>(x * 1723.f + y * 93241.f + z * 149812.f + 3824.f + seed));
-}
+// A cascade is rescanned once the camera moved this fraction of its super-chunk size.
+constexpr double kRescanFraction = 1.0 / 32.0;
 
-inline float grad(int h, float x, float y, float z) {
-    switch (h & 0xF) {
-        case 0x0: return  x + y;
-        case 0x1: return -x + y;
-        case 0x2: return  x - y;
-        case 0x3: return -x - y;
-        case 0x4: return  x + z;
-        case 0x5: return -x + z;
-        case 0x6: return  x - z;
-        case 0x7: return -x - z;
-        case 0x8: return  y + z;
-        case 0x9: return -y + z;
-        case 0xA: return  y - z;
-        case 0xB: return -y - z;
-        case 0xC: return  y + x;
-        case 0xD: return -y + z;
-        case 0xE: return  y - x;
-        case 0xF: return -y - z;
-        default:  return 0.f;
-    }
-}
-
-inline float fade(float t) {
-    return t * t * t * (t * (t * 6.f - 15.f) + 10.f);
-}
-
-inline float lerp(float a, float b, float t) {
-    return a * (1.f - t) + b * t;
-}
-
-// Matches cudaNoise::perlinNoise(pos, scale, seed)
-inline float perlinNoise(float px, float py, float pz, float scale, int seed) {
-    const float fseed = static_cast<float>(seed);
-    px *= scale; py *= scale; pz *= scale;
-    float ix = std::floor(px), iy = std::floor(py), iz = std::floor(pz);
-    px -= ix; py -= iy; pz -= iz;
-    const float u = fade(px), v = fade(py), w = fade(pz);
-
-    const float i000 = grad(randomIntGrid(ix,      iy,      iz,      fseed), px,      py,      pz     );
-    const float i100 = grad(randomIntGrid(ix+1.f,  iy,      iz,      fseed), px-1.f,  py,      pz     );
-    const float i010 = grad(randomIntGrid(ix,      iy+1.f,  iz,      fseed), px,      py-1.f,  pz     );
-    const float i110 = grad(randomIntGrid(ix+1.f,  iy+1.f,  iz,      fseed), px-1.f,  py-1.f,  pz     );
-    const float i001 = grad(randomIntGrid(ix,      iy,      iz+1.f,  fseed), px,      py,      pz-1.f );
-    const float i101 = grad(randomIntGrid(ix+1.f,  iy,      iz+1.f,  fseed), px-1.f,  py,      pz-1.f );
-    const float i011 = grad(randomIntGrid(ix,      iy+1.f,  iz+1.f,  fseed), px,      py-1.f,  pz-1.f );
-    const float i111 = grad(randomIntGrid(ix+1.f,  iy+1.f,  iz+1.f,  fseed), px-1.f,  py-1.f,  pz-1.f);
-
-    const float x00 = lerp(i000, i100, u);
-    const float x10 = lerp(i010, i110, u);
-    const float x01 = lerp(i001, i101, u);
-    const float x11 = lerp(i011, i111, u);
-    return lerp(lerp(x00, x10, v), lerp(x01, x11, v), w);
-}
-
-// Matches cudaNoise::repeaterPerlin(pos, scale, seed, n, lacunarity, decay).
-// NOTE: `seed` is intentionally unused — the GPU version ignores it too.
-inline float repeaterPerlin(float px, float py, float pz,
-                             float scale, int /*seed*/,
-                             int n, float lacunarity, float decay) {
-    float acc = 0.f, amp = 1.f;
-    for (int i = 0; i < n; ++i) {
-        acc += perlinNoise(px * scale, py * scale, pz * scale, 1.f, (i + 38) * 27389482) * amp;
-        scale *= lacunarity;
-        amp   *= decay;
-    }
-    return acc;
-}
-
-} // namespace CPUNoise
-
-float ManhattanChunkScoringPolicy::Score(const ChunkKey& camera_sc,
-                                         const ChunkKey& candidate_sc) const {
-    const int dx = std::abs(static_cast<int>(candidate_sc.x) - static_cast<int>(camera_sc.x));
-    //const int dy = std::abs(static_cast<int>(candidate_sc.y) - static_cast<int>(camera_sc.y));
-    const int dz = std::abs(static_cast<int>(candidate_sc.z) - static_cast<int>(camera_sc.z));
-    const int manhattan = dx + 0 + dz;
-    // Higher score means more urgent. Add 1 to avoid divide-by-zero at camera chunk.
-    return 1.0f / static_cast<float>(manhattan + 1);
-}
+} // namespace
 
 // ============================================================
 // ChunkStreamingManager
 // ============================================================
 
 ChunkStreamingManager::ChunkStreamingManager()
-    : scoring_policy_(std::make_unique<ManhattanChunkScoringPolicy>()), virtualMap({ WORLD_SC_X , WORLD_SC_Y, WORLD_SC_Z }) {
+    : virtualMap({ static_cast<int>(WORLD_SC_X), static_cast<int>(WORLD_SC_Y), static_cast<int>(WORLD_SC_Z) }) {
 }
 
 ChunkStreamingManager::~ChunkStreamingManager() {
@@ -138,118 +48,345 @@ ChunkStreamingManager::~ChunkStreamingManager() {
     workers_.clear();
 
     // Shut down DF thread
-    df_shutdown_.store(true, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(df_mutex_);
+        df_shutdown_.store(true, std::memory_order_relaxed);
+    }
     df_cv_.notify_all();
     if (df_thread_.joinable()) df_thread_.join();
 
-    // Free GPU resources
-    if (d_pool_data_)     { cudaFree(d_pool_data_);     d_pool_data_     = nullptr; }
-    if (d_brick_indices_) { cudaFree(d_brick_indices_); d_brick_indices_ = nullptr; }
-    if (d_brick_bounds_)  { cudaFree(d_brick_bounds_);  d_brick_bounds_  = nullptr; }
-    if (d_dist_field_)    { cudaFree(d_dist_field_);    d_dist_field_    = nullptr; }
-    if (d_lowres_bits_)   { cudaFree(d_lowres_bits_);   d_lowres_bits_   = nullptr; }
+    cudaDeviceSynchronize();
+    if (d_pool_) { cudaFree(d_pool_); d_pool_ = nullptr; }
+    for (Cascade& c : cascades_) FreeCascade(c);
+}
 
-    // Free pinned host buffers
-    if (pin_brick_indices_) { cudaFreeHost(pin_brick_indices_); pin_brick_indices_ = nullptr; }
-    if (pin_dist_field_)    { cudaFreeHost(pin_dist_field_);    pin_dist_field_    = nullptr; }
-    if (pin_lr_bits_)       { cudaFreeHost(pin_lr_bits_);       pin_lr_bits_       = nullptr; }
+void ChunkStreamingManager::FreeCascade(Cascade& c) {
+    if (c.d_cell_index)  cudaFree(c.d_cell_index);
+    if (c.d_sc_lod)      cudaFree(c.d_sc_lod);
+    if (c.d_sc_dist)     cudaFree(c.d_sc_dist);
+    if (c.d_dist_field)  cudaFree(c.d_dist_field);
+    if (c.d_lowres_bits) cudaFree(c.d_lowres_bits);
+    if (c.pin_cell_index) cudaFreeHost(c.pin_cell_index);
+    if (c.pin_dist_field) cudaFreeHost(c.pin_dist_field);
+    if (c.pin_lr_bits)    cudaFreeHost(c.pin_lr_bits);
+    if (c.pin_sc_lod)     cudaFreeHost(c.pin_sc_lod);
+    if (c.pin_sc_dist)    cudaFreeHost(c.pin_sc_dist);
+    c.d_cell_index = nullptr; c.d_sc_lod = nullptr; c.d_sc_dist = nullptr; c.d_dist_field = nullptr; c.d_lowres_bits = nullptr;
+    c.pin_cell_index = nullptr; c.pin_dist_field = nullptr; c.pin_lr_bits = nullptr; c.pin_sc_lod = nullptr; c.pin_sc_dist = nullptr;
+}
+
+// Device + pinned buffers of one cascade, all empty.  Returns false (leaving nothing allocated)
+// when the GPU or the host cannot provide them.
+bool ChunkStreamingManager::AllocateCascade(Cascade& c) {
+    const size_t indices_bytes = static_cast<size_t>(LR_TOTAL) * sizeof(uint32_t);
+    const size_t df_bytes      = LR_TOTAL * sizeof(uint8_t);
+    const size_t lr_bits_bytes = static_cast<size_t>((LR_TOTAL + 31u) / 32u) * sizeof(uint32_t);
+
+    bool ok = true;
+    ok = ok && cudaMalloc(reinterpret_cast<void**>(&c.d_cell_index),  indices_bytes) == cudaSuccess;
+    ok = ok && cudaMalloc(reinterpret_cast<void**>(&c.d_sc_lod),      SC_TOTAL) == cudaSuccess;
+    ok = ok && cudaMalloc(reinterpret_cast<void**>(&c.d_sc_dist),     SC_TOTAL) == cudaSuccess;
+    ok = ok && cudaMalloc(reinterpret_cast<void**>(&c.d_dist_field),  df_bytes) == cudaSuccess;
+    ok = ok && cudaMalloc(reinterpret_cast<void**>(&c.d_lowres_bits), lr_bits_bytes) == cudaSuccess;
+    ok = ok && cudaMallocHost(reinterpret_cast<void**>(&c.pin_cell_index), indices_bytes) == cudaSuccess;
+    ok = ok && cudaMallocHost(reinterpret_cast<void**>(&c.pin_dist_field), df_bytes) == cudaSuccess;
+    ok = ok && cudaMallocHost(reinterpret_cast<void**>(&c.pin_lr_bits),    lr_bits_bytes) == cudaSuccess;
+    ok = ok && cudaMallocHost(reinterpret_cast<void**>(&c.pin_sc_lod),     SC_TOTAL) == cudaSuccess;
+    ok = ok && cudaMallocHost(reinterpret_cast<void**>(&c.pin_sc_dist),    SC_TOTAL) == cudaSuccess;
+    if (!ok) {
+        cudaGetLastError();
+        FreeCascade(c);
+        return false;
+    }
+
+    cudaMemset(c.d_cell_index, 0xFF, indices_bytes);    // BRICK_EMPTY everywhere
+    cudaMemset(c.d_sc_lod, 0, SC_TOTAL);
+    cudaMemset(c.d_sc_dist, SC_NOT_RESIDENT, SC_TOTAL);  // every super-chunk is unloaded
+    cudaMemset(c.d_dist_field, 0x01, df_bytes);          // dist = 1: no skipping through unloaded space
+    cudaMemset(c.d_lowres_bits, 0x00, lr_bits_bytes);    // all empty
+
+    std::memset(c.pin_cell_index, 0xFF, indices_bytes);
+    std::memset(c.pin_dist_field, 0x01, df_bytes);
+    std::memset(c.pin_lr_bits,    0x00, lr_bits_bytes);
+    std::memset(c.pin_sc_lod,     0x00, SC_TOTAL);
+    std::memset(c.pin_sc_dist,    SC_NOT_RESIDENT, SC_TOTAL);
+
+    c.occupancy.assign(LR_TOTAL, 0u);
+    c.sc_loaded.assign(SC_TOTAL, 0u);
+    c.sc_nonempty.assign(SC_TOTAL, 0u);
+    c.sc_dirty.assign(SC_TOTAL, 0u);
+    c.slots.assign(SC_TOTAL, Slot{});
+    return true;
+}
+
+// Distance (in super-chunks, periodic on every axis like the tracer's grid) from each
+// super-chunk to the nearest non-empty or unloaded one, with SC_NOT_RESIDENT set on the
+// unloaded ones.  Cheap (8k nodes), so it is rebuilt on the main thread whenever a
+// super-chunk's state changes and is therefore always consistent with the occupancy that was
+// uploaded together with it.
+void ChunkStreamingManager::BuildSuperChunkDistance(const Cascade& c, uint8_t* out) {
+    constexpr uint8_t kCap = 63;
+    std::memset(out, kCap, SC_TOTAL);
+    std::vector<uint16_t> queue;
+    queue.reserve(SC_TOTAL);
+    for (uint32_t t = 0; t < SC_TOTAL; ++t) {
+        if (!c.sc_loaded[t] || c.sc_nonempty[t]) {
+            out[t] = 0;
+            queue.push_back(static_cast<uint16_t>(t));
+        }
+    }
+    auto wrap = [](int v, int n) { return v < 0 ? v + n : (v >= n ? v - n : v); };
+    for (size_t head = 0; head < queue.size(); ++head) {
+        const uint32_t t = queue[head];
+        const uint8_t next = static_cast<uint8_t>(out[t] + 1u);
+        if (next >= kCap) continue;
+        const int x = static_cast<int>(t % WORLD_SC_X);
+        const int y = static_cast<int>((t / WORLD_SC_X) % WORLD_SC_Y);
+        const int z = static_cast<int>(t / (WORLD_SC_X * WORLD_SC_Y));
+        for (int dz = -1; dz <= 1; ++dz) {
+            const int nz = wrap(z + dz, static_cast<int>(WORLD_SC_Z));
+            for (int dy = -1; dy <= 1; ++dy) {
+                const int ny = wrap(y + dy, static_cast<int>(WORLD_SC_Y));
+                for (int dx = -1; dx <= 1; ++dx) {
+                    if (!dx && !dy && !dz) continue;
+                    const int nx = wrap(x + dx, static_cast<int>(WORLD_SC_X));
+                    const uint32_t nt = static_cast<uint32_t>(nx) + static_cast<uint32_t>(ny) * WORLD_SC_X +
+                                        static_cast<uint32_t>(nz) * WORLD_SC_X * WORLD_SC_Y;
+                    if (out[nt] <= next) continue;
+                    out[nt] = next;
+                    queue.push_back(static_cast<uint16_t>(nt));
+                }
+            }
+        }
+    }
+    for (uint32_t t = 0; t < SC_TOTAL; ++t)
+        if (!c.sc_loaded[t]) out[t] |= SC_NOT_RESIDENT;
 }
 
 // ============================================================
-void ChunkStreamingManager::Init(VoxelRaytracer3D* raytracer, uint32_t brick_words) {
-    brick_words_ = brick_words;
+void ChunkStreamingManager::Init(uint32_t cascade_count) {
+    cascade_count = std::max(1u, std::min(cascade_count, MAX_CASCADES));
+    lr_words_ = (LR_TOTAL + 31u) / 32u;
 
-    const size_t pool_bytes    = static_cast<size_t>(MAX_POOL_BRICKS) * brick_words * sizeof(uint32_t);
-    const size_t indices_bytes = LR_TOTAL * sizeof(uint32_t);
-    const size_t bounds_bytes  = static_cast<size_t>(MAX_POOL_BRICKS) * sizeof(BrickBounds);
-    const size_t df_bytes      = LR_TOTAL * sizeof(uint8_t);
-    const size_t lr_words      = (LR_TOTAL + 31u) / 32u;
-    const size_t lr_bits_bytes = lr_words * sizeof(uint32_t);
+    // Cascades first (they are required); a GPU that is short on memory gets fewer of them.
+    cascades_.resize(cascade_count);
+    uint32_t allocated = 0;
+    for (uint32_t k = 0; k < cascade_count; ++k) {
+        Cascade& c = cascades_[k];
+        c.index = static_cast<int>(k);
+        c.scale = static_cast<double>(1ull << k);
+        c.sc_size = static_cast<double>(SC_VOXEL_DIM) * c.scale;
+        if (!AllocateCascade(c)) break;
+        ++allocated;
+    }
+    if (allocated == 0) {
+        std::cerr << "[Streaming] Could not allocate the cascade grids\n";
+        std::abort();
+    }
+    if (allocated < cascade_count) {
+        std::cerr << "[Streaming] Warning: only " << allocated << " of " << cascade_count
+                  << " cascades fit in memory\n";
+        cascades_.resize(allocated);
+    }
 
-    cudaMalloc(reinterpret_cast<void**>(&d_pool_data_),     pool_bytes);
-    cudaMalloc(reinterpret_cast<void**>(&d_brick_indices_), indices_bytes);
-    cudaMalloc(reinterpret_cast<void**>(&d_brick_bounds_),  bounds_bytes);
-    cudaMemset(d_brick_bounds_, 0, bounds_bytes);
-    cudaMalloc(reinterpret_cast<void**>(&d_dist_field_),    df_bytes);
-    cudaMalloc(reinterpret_cast<void**>(&d_lowres_bits_),   lr_bits_bytes);
-
-    // UINT32_MAX (0xFFFFFFFF) per index → all unloaded
-    cudaMemset(d_brick_indices_, 0xFF, indices_bytes);
-    // dist = 1 everywhere: no accidental skipping through unloaded regions
-    cudaMemset(d_dist_field_, 0x01, df_bytes);
-    // occupancy = 0: all empty
-    cudaMemset(d_lowres_bits_, 0x00, lr_bits_bytes);
-
-    lr_words_ = static_cast<uint32_t>(lr_words);
-
-    // Pinned host staging buffers — page-locked memory lets cudaMemcpyAsync
-    // DMA directly without an internal staging copy, so it truly returns
-    // to the CPU immediately.
-    cudaMallocHost(reinterpret_cast<void**>(&pin_brick_indices_), indices_bytes);
-    cudaMallocHost(reinterpret_cast<void**>(&pin_dist_field_),    df_bytes);
-    cudaMallocHost(reinterpret_cast<void**>(&pin_lr_bits_),       lr_bits_bytes);
-
-    std::memset(pin_brick_indices_, 0xFF, indices_bytes);  // UINT32_MAX: all unloaded
-    std::memset(pin_dist_field_,    0x01, df_bytes);       // dist = 1: safe, no skip
-    std::memset(pin_lr_bits_,       0x00, lr_bits_bytes);  // all empty
-
-    // CPU-only state (not uploaded to GPU directly)
-    cpu_occupancy_.assign(LR_TOTAL, 0u);
-    cpu_sc_loaded_.assign(WORLD_SC_X * WORLD_SC_Y * WORLD_SC_Z, false);
-
-    // Slot allocator: one free range covering the full pool
-    free_ranges_.push_back({0u, MAX_POOL_BRICKS});
-
-    // Bind GPU resources to the raytracer (single binding, pointers never change)
-    raytracer->BindStreamingResources(
-        d_pool_data_, d_brick_indices_, d_brick_bounds_, brick_words, STREAM_BRICK_DIM,
-        d_dist_field_,
-        d_lowres_bits_,
-        static_cast<uint16_t>(LR_DIM_X),
-        static_cast<uint16_t>(LR_DIM_Y),
-        static_cast<uint16_t>(LR_DIM_Z));
+    // The pool is a budget; shrink it if the GPU cannot hold it.
+    pool_words_ = POOL_WORDS;
+    while (true) {
+        const cudaError_t err = cudaMalloc(reinterpret_cast<void**>(&d_pool_),
+                                           static_cast<size_t>(pool_words_) * sizeof(uint32_t));
+        if (err == cudaSuccess) break;
+        cudaGetLastError();
+        d_pool_ = nullptr;
+        pool_words_ /= 2;
+        if (pool_words_ < (16u * 1024u * 1024u)) {
+            std::cerr << "[Streaming] Could not allocate a voxel pool\n";
+            std::abort();
+        }
+    }
+    free_ranges_.push_back({0u, pool_words_});
+    cascade_count = allocated;
 
     // Worker threads: leave cores for render thread + DF thread
     const uint32_t hw = std::thread::hardware_concurrency();
-    const uint32_t nw = std::min(MAX_WORKER_THREADS, hw > 2u ? hw - 2u : 1u);
+    const uint32_t nw = std::max(1u, std::min(MAX_WORKER_THREADS, hw > 4u ? hw - 4u : 1u));
     workers_.reserve(nw);
     for (uint32_t i = 0; i < nw; ++i) {
         workers_.emplace_back(&ChunkStreamingManager::WorkerThread, this);
     }
-
-    // Dedicated DF rebuild thread (keeps BFS off the render thread entirely)
     df_thread_ = std::thread(&ChunkStreamingManager::DFThread, this);
 
-    std::cout << "[Streaming] Initialized: "
-              << nw << " worker threads, "
-              << (pool_bytes / (1024 * 1024)) << " MB pool\n";
+    std::cout << "[Streaming] Initialized: " << nw << " workers, " << cascade_count << " cascades, window "
+              << WORLD_SC_X << "x" << WORLD_SC_Y << "x" << WORLD_SC_Z << " SC ("
+              << LR_DIM_X << "x" << LR_DIM_Y << "x" << LR_DIM_Z << " cells), pool "
+              << (static_cast<uint64_t>(pool_words_) * 4 / (1024 * 1024)) << " MB, view distance "
+              << (cascades_.back().sc_size * WORLD_SC_X / 2) << " units\n";
 }
 
-bool ChunkStreamingManager::IsWithinStreamBounds(const ChunkKey& key, const ChunkKey& sc) const {
-    const int half_sc_x = static_cast<int>(WORLD_SC_X / 2);
-    const int half_sc_y = static_cast<int>(WORLD_SC_Y / 2);
-    const int half_sc_z = static_cast<int>(WORLD_SC_Z / 2);
-
-	auto sc_cx = static_cast<int>(sc.x);
-	auto sc_cy = static_cast<int>(sc.y);
-	auto sc_cz = static_cast<int>(sc.z);
-
-	int key_x = static_cast<int>(key.x);
-	int key_y = static_cast<int>(key.y);
-	int key_z = static_cast<int>(key.z);
-
-    int pos_bound_x = sc_cx + half_sc_x;
-    int neg_bound_x = sc_cx - half_sc_x;
-    int pos_bound_y = sc_cy + half_sc_y;
-    int neg_bound_y = sc_cy - half_sc_y;
-    int pos_bound_z = sc_cz + half_sc_z;
-    int neg_bound_z = sc_cz - half_sc_z;
-
-    if (key_x >= pos_bound_x || key_x < neg_bound_x ||
-        key_z >= pos_bound_z || key_z < neg_bound_z) {
-        return false;
+// ============================================================
+// Window / key helpers
+// ============================================================
+bool ChunkStreamingManager::IsWithinStreamBounds(const ChunkKey& key) const {
+    // Keys are world SC + half the window, so the window is [floor(cam / SC), +W).
+    const Cascade& c = cascades_[key.c];
+    const int64_t k[3] = {key.x, key.y, key.z};
+    for (int a = 0; a < 3; ++a) {
+        if (k[a] < c.floor_[a] || k[a] >= c.floor_[a] + kWindow[a]) return false;
     }
     return true;
+}
+
+uint32_t ChunkStreamingManager::PhysicalSuperChunkIndex(const ChunkKey& key) const {
+    // Same order as the tiled Morton cell layout: tile = x + y * WX + z * WX * WY.
+    const auto phys = virtualMap.GetPhysicalSlot({ key.x, key.y, key.z });
+    return static_cast<uint32_t>(phys[0])
+        + static_cast<uint32_t>(phys[1]) * WORLD_SC_X
+        + static_cast<uint32_t>(phys[2]) * WORLD_SC_X * WORLD_SC_Y;
+}
+
+// ============================================================
+// LOD
+// ============================================================
+float ChunkStreamingManager::ChunkDistance(const ChunkKey& key) const {
+    const double sc = cascades_[key.c].sc_size;
+    const int64_t k[3] = {key.x, key.y, key.z};
+    double d2 = 0.0;
+    for (int a = 0; a < 3; ++a) {
+        const double lo = static_cast<double>(k[a] - kHalf[a]) * sc;
+        const double hi = lo + sc;
+        const double c = pred_pos_[a];
+        const double d = c < lo ? lo - c : (c > hi ? c - hi : 0.0);
+        d2 += d * d;
+    }
+    return static_cast<float>(std::sqrt(d2));
+}
+
+float ChunkStreamingManager::LodFloat(float distance) const {
+    // A voxel of edge s at distance d covers s * K / d pixels, K = height / (2 tan(fov/2)).
+    const double kPixels = lod_settings_.screen_height /
+        (2.0 * std::tan(lod_settings_.fov_degrees * 0.5 * 3.14159265358979323846 / 180.0));
+    const double d = std::max(static_cast<double>(distance), 1.0);
+    const double lod = std::log2(lod_settings_.pixel_threshold * d / kPixels) + lod_bias_;
+    return static_cast<float>(std::min(std::max(lod, -4.0), 40.0));
+}
+
+int ChunkStreamingManager::ResolveLod(float lod_f, int cascade, bool covered, int current_lod) const {
+    constexpr int kMax = Terrain::MAX_LOD;
+    // Content under a finer cascade is only seen where the finer chunk is missing (the tracer
+    // falls back to it) and by shadow rays, so it is kept at a cheap level, deterministically.
+    if (covered) return COVERED_LOD;
+    // Voxel size is 2^(lod + cascade): the total level splits into cascade + chunk LOD.
+    const float rel = lod_f - static_cast<float>(cascade);
+    if (current_lod >= 0) {
+        const float h = lod_settings_.hysteresis;
+        const float lo = current_lod <= 0 ? -1e9f : static_cast<float>(current_lod) - h;
+        const float hi = current_lod >= kMax ? 1e9f : static_cast<float>(current_lod) + 1.0f + h;
+        if (rel >= lo && rel < hi) return current_lod;
+    }
+    return std::min(std::max(static_cast<int>(std::floor(rel)), 0), kMax);
+}
+
+bool ChunkStreamingManager::LodAcceptable(float lod_f, int cascade, bool covered, int lod) const {
+    return ResolveLod(lod_f, cascade, covered, lod) == lod;
+}
+
+// Decides what to build for a chunk.  Resident chunks are refined when their LOD is no longer
+// acceptable (with hysteresis); a provisional stand-in is refined to the exact canonical LOD.
+// Chunks that are not resident whose canonical LOD is expensive first get a cheap stand-in.
+bool ChunkStreamingManager::PlanLod(const Slot* resident_slot, int cascade, bool covered, float lod_f,
+                                    int& lod, bool& bootstrap) const {
+    bootstrap = false;
+    if (resident_slot) {
+        if (resident_slot->provisional) {
+            const int canonical = ResolveLod(lod_f, cascade, covered, -1);
+            if (canonical == resident_slot->lod) return false;
+            lod = canonical;
+            return true;
+        }
+        if (LodAcceptable(lod_f, cascade, covered, resident_slot->lod)) return false;
+        lod = ResolveLod(lod_f, cascade, covered, resident_slot->lod);
+        return true;
+    }
+    const int canonical = ResolveLod(lod_f, cascade, covered, -1);
+    if (!covered && canonical < BOOTSTRAP_LOD) {
+        lod = BOOTSTRAP_LOD;
+        bootstrap = true;
+    } else {
+        lod = canonical;
+    }
+    return true;
+}
+
+// True when the whole super-chunk lies inside the next finer cascade's resident window.
+bool ChunkStreamingManager::IsCoveredByFinerCascade(const ChunkKey& key) const {
+    if (key.c == 0) return false;
+    const Cascade& f = cascades_[key.c - 1];
+    if (!f.window_valid) return false;
+    const int64_t k[3] = {key.x, key.y, key.z};
+    for (int a = 0; a < 3; ++a) {
+        // Super-chunk wsc of this cascade = sub-chunks 2*wsc and 2*wsc + 1 of the finer one.
+        const int64_t lo = 2 * (k[a] - kHalf[a]) + kHalf[a];
+        if (lo < f.floor_[a] || lo + 1 >= f.floor_[a] + kWindow[a]) return false;
+    }
+    return true;
+}
+
+bool ChunkStreamingManager::HasCoarserData(const ChunkKey& key) const {
+    const int64_t w[3] = { static_cast<int64_t>(key.x) - kHalfX, static_cast<int64_t>(key.y) - kHalfY,
+                           static_cast<int64_t>(key.z) - kHalfZ };   // world super-chunk of this cascade
+    for (int c = key.c + 1; c < static_cast<int>(cascades_.size()); ++c) {
+        const int shift = c - key.c;
+        const ChunkKey k{ static_cast<ChunkKeyType>((w[0] >> shift) + kHalfX),
+                          static_cast<ChunkKeyType>((w[1] >> shift) + kHalfY),
+                          static_cast<ChunkKeyType>((w[2] >> shift) + kHalfZ),
+                          static_cast<ChunkKeyType>(c) };
+        if (!IsWithinStreamBounds(k)) continue;
+        const Slot& s = cascades_[c].slots[PhysicalSuperChunkIndex(k)];
+        if (s.loaded && s.key == k) return true;
+    }
+    return false;
+}
+
+// Memory-pressure feedback: when the pool is (nearly) full or chunks were refused,
+// every chunk is asked for a coarser LOD (8x less memory per level); the bias
+// relaxes again once there is headroom.
+void ChunkStreamingManager::UpdatePoolPressure() {
+    if (frame_ % 30 != 0) return;
+    const double used = static_cast<double>(pool_used_words_) / static_cast<double>(pool_words_);
+    if (pressure_events_ > 0 || used > 0.9) {
+        lod_bias_ = std::min(lod_bias_ + 0.5f, static_cast<float>(Terrain::MAX_LOD));
+    } else if (used < 0.6 && lod_bias_ > 0.0f) {
+        lod_bias_ = std::max(lod_bias_ - 0.25f, 0.0f);
+    }
+    pressure_events_ = 0;
+}
+
+float ChunkStreamingManager::ChunkPriority(const ChunkKey& key, float distance, bool first_load) const {
+    // View alignment: chunks ahead of the camera first, but never starve the rest.
+    float align = 1.0f;
+    if (distance > 1.0f) {
+        const double sc = cascades_[key.c].sc_size;
+        const double c[3] = {
+            (static_cast<double>(key.x - kHalfX) + 0.5) * sc - pred_pos_[0],
+            (static_cast<double>(key.y - kHalfY) + 0.5) * sc - pred_pos_[1],
+            (static_cast<double>(key.z - kHalfZ) + 0.5) * sc - pred_pos_[2]};
+        const double len = std::sqrt(c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
+        if (len > 1e-6) {
+            const double dot = (c[0] * cam_fwd_.x + c[1] * cam_fwd_.y + c[2] * cam_fwd_.z) / len;
+            align = static_cast<float>(std::max(dot, 0.0));
+        }
+    }
+    const float weight = 0.55f + 0.45f * align;
+    if (first_load && !HasCoarserData(key)) {
+        // A hole: nothing at all can be shown here, so these go before everything else.  They are
+        // ranked by angular size (distance in units of the chunk's own size), which lets every
+        // cascade's near part compete equally and fills the whole view from coarse to fine.
+        const float angular = 1.0f / (1.0f + distance / static_cast<float>(cascades_[key.c].sc_size));
+        return 16.0f * angular * weight;
+    }
+    // Absolute distance: near chunks of any cascade beat far ones.
+    const float proximity = 1.0f / (1.0f + distance / static_cast<float>(SC_VOXEL_DIM));
+    // Other first loads replace a coarser stand-in; refinements only improve quality.
+    return (first_load ? 4.0f : 1.0f) * proximity * weight;
 }
 
 // ============================================================
@@ -259,260 +396,401 @@ void ChunkStreamingManager::WaitForPinnedCopies() {
     pinned_copy_pending_ = false;
 }
 
-void ChunkStreamingManager::InvalidateDistanceField() {
-    // Drop any field built from older occupancy, and stop the tracer from
-    // skipping until a rebuild that includes this edit is uploaded.
+void ChunkStreamingManager::InvalidateDistanceField(Cascade& c) {
+    // Stop the tracer from skipping until a rebuild that includes this change is
+    // uploaded, and discard any rebuild that started before it.
     {
         std::lock_guard<std::mutex> lk(df_mutex_);
-        df_rebuild_requested_ = true;
-        df_result_ready_ = false;
+        ++c.df_epoch;
+        c.df_rebuild_requested = true;
+        c.df_result_ready = false;
     }
-    if (pin_dist_field_)
-        std::fill(pin_dist_field_, pin_dist_field_ + LR_TOTAL, static_cast<uint8_t>(1));
+    if (!c.df_all_ones) {
+        std::memset(c.pin_dist_field, 1, LR_TOTAL);
+        c.df_all_ones = true;
+        c.df_gpu_dirty = true;
+    }
     df_cv_.notify_one();
 }
 
-uint32_t ChunkStreamingManager::PhysicalSuperChunkIndex(const ChunkKey& key) const {
-    const auto phys = virtualMap.GetPhysicalSlot({
-        static_cast<int>(key.x),
-        static_cast<int>(key.y),
-        static_cast<int>(key.z)});
-    return static_cast<uint32_t>(phys[0])
-        + static_cast<uint32_t>(phys[1]) * WORLD_SC_X
-        + static_cast<uint32_t>(phys[2]) * WORLD_SC_X * WORLD_SC_Y;
-}
-
-void ChunkStreamingManager::UpdateCamera(double cam_x, double cam_y, double cam_z, float3 cam_fwd) {
-    (void)cam_fwd;
-    WaitForPinnedCopies();
-
-    // Camera super-chunk position. floor, not trunc, so negative coordinates
-    // fall in the chunk that actually contains them.
-	const int half_sc_x = static_cast<int>(WORLD_SC_X / 2);
-	const int half_sc_y = static_cast<int>(WORLD_SC_Y / 2);
-	const int half_sc_z = static_cast<int>(WORLD_SC_Z / 2);
-    const double sc_scale = static_cast<double>(SC_VOXEL_DIM);
-
-    const int sc_cx = half_sc_x + static_cast<int>(std::floor(cam_x / sc_scale));
-    const int sc_cy = half_sc_y + static_cast<int>(std::floor(cam_y / sc_scale));
-    const int sc_cz = half_sc_z + static_cast<int>(std::floor(cam_z / sc_scale));
-	Logger::getInstance().write("Streaming Camera", "Camera SC: (", sc_cx, ", ", sc_cy, ", ", sc_cz, ")");
-    Logger::getInstance().write("Streaming", "Loaded: ", loaded_.size(), ", Building: ", building_.size(), ", In-flight: ", in_flight_.size(), ", Queued: ", build_queue_.size());
-
-    const ChunkKey cam_sc{static_cast<ChunkKeyType>(sc_cx),
-                          static_cast<ChunkKeyType>(sc_cy),
-                          static_cast<ChunkKeyType>(sc_cz)};
-
+void ChunkStreamingManager::RequestDistanceFieldRebuild(Cascade& c) {
     {
-        std::lock_guard<std::mutex> lk(cam_mutex_);
-        cam_sc_snapshot_ = cam_sc;
+        std::lock_guard<std::mutex> lk(df_mutex_);
+        c.df_rebuild_requested = true;
     }
-
-    // Re-score queued (not currently building) requests so nearer/higher-score
-    // chunks can move ahead as the camera changes.
-    {
-        std::lock_guard<std::mutex> lk(build_queue_mutex_);
-        if (!build_queue_.empty()) {
-            std::vector<BuildRequest> pending;
-            pending.reserve(build_queue_.size());
-            while (!build_queue_.empty()) {
-                auto req = build_queue_.top();
-                build_queue_.pop();
-                req.priority = ChunkPriority(cam_sc, req.key);
-                pending.push_back(req);
-            }
-            for (const auto& req : pending) {
-                build_queue_.push(req);
-            }
-        }
-    }
-
-	// Evict loaded chunks that are now outside of the virtual map bounds.
-    {
-        std::vector<ChunkKey> to_evict;
-        to_evict.reserve(loaded_.size());
-        for (const auto& kv : loaded_) {
-            const ChunkKey& key = kv.first;
-            if (!IsWithinStreamBounds(key, cam_sc)) {
-                to_evict.push_back(key);
-            }
-        }
-        for (const auto& key : to_evict) {
-            EvictChunk(key);
-        }
-    }
-
-    // Candidate SCs within render distance, sorted by policy score
-    //const int sc_radius = STREAM_RENDER_RADIUS_SC;
-
-    std::vector<BuildRequest> candidates;
-    for (int dz = -half_sc_z; dz < half_sc_z; ++dz) {
-        for (int dy = -half_sc_y; dy < half_sc_y; ++dy) {
-            for (int dx = -half_sc_x; dx < half_sc_x; ++dx) {
-                const int sx = sc_cx + dx, sy = half_sc_y + dy, sz = sc_cz + dz;
-
-                const ChunkKey key{ static_cast<ChunkKeyType>(sx),
-                                    static_cast<ChunkKeyType>(sy),
-                                    static_cast<ChunkKeyType>(sz) };
-
-                if (loaded_.count(key)) continue;
-                {
-                    std::lock_guard<std::mutex> lk(in_flight_mutex_);
-                    if (in_flight_.count(key)) continue;
-                }
-
-                candidates.push_back({key, ChunkPriority(cam_sc, key)});
-            }
-        }
-    }
-
-    if (!candidates.empty()) {
-        std::sort(candidates.begin(), candidates.end(),
-                  [](const BuildRequest& a, const BuildRequest& b) {
-                      return a.priority > b.priority;
-                  });
-
-        // Preempt currently building chunks when they are lower priority than
-        // top candidates that are not yet in-flight.
-        {
-            std::vector<ChunkKey> current_building;
-            {
-                std::lock_guard<std::mutex> lk(build_state_mutex_);
-                current_building.reserve(building_.size());
-                for (const auto& key : building_) current_building.push_back(key);
-            }
-
-            if (!current_building.empty()) {
-                std::vector<float> build_scores;
-                build_scores.reserve(current_building.size());
-                for (const auto& key : current_building) {
-                    build_scores.push_back(ChunkPriority(cam_sc, key));
-                }
-                std::sort(build_scores.begin(), build_scores.end());
-
-                size_t target_idx = 0;
-                for (const auto& cand : candidates) {
-                    if (target_idx >= build_scores.size()) break;
-
-                    bool already_in_flight = false;
-                    {
-                        std::lock_guard<std::mutex> lk(in_flight_mutex_);
-                        already_in_flight = in_flight_.count(cand.key) != 0;
-                    }
-                    if (already_in_flight) continue;
-
-                    const float weakest_building = build_scores[target_idx];
-					bool is_within_bounds = IsWithinStreamBounds(cand.key, cam_sc);
-                    if (cand.priority > weakest_building || !is_within_bounds) {
-                        // Cancel one currently building chunk that is at or below
-                        // the weakest score bucket.
-                        // Cancel builds that are now outside of stream bounds too
-                        ChunkKey to_cancel{};
-                        bool found = false;
-                        {
-                            std::lock_guard<std::mutex> lk(build_state_mutex_);
-                            for (const auto& bk : building_) {
-                                if (ChunkPriority(cam_sc, bk) <= weakest_building) {
-                                    to_cancel = bk;
-                                    found = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if (found) {
-                            RequestBuildCancel(to_cancel);
-                            ++target_idx;
-                        }
-                    }
-                }
-            }
-        }
-
-        std::vector<BuildRequest> to_enqueue;
-        {
-            std::lock_guard<std::mutex> lk(in_flight_mutex_);
-            const size_t in_flight_count = in_flight_.size();
-            if (in_flight_count < MAX_QUEUED_CHUNKS) {
-                const size_t capacity = static_cast<size_t>(MAX_QUEUED_CHUNKS) - in_flight_count;
-                const size_t take = std::min(capacity, candidates.size());
-                to_enqueue.reserve(take);
-                for (size_t i = 0; i < take; ++i) {
-                    in_flight_.insert(candidates[i].key);
-                    to_enqueue.push_back(candidates[i]);
-                }
-            }
-        }
-
-        if (!to_enqueue.empty()) {
-            std::lock_guard<std::mutex> lk(build_queue_mutex_);
-            for (const auto& req : to_enqueue) {
-                build_queue_.push(req);
-            }
-            build_queue_cv_.notify_all();
-        }
-    }
+    df_cv_.notify_one();
 }
 
 // ============================================================
-bool ChunkStreamingManager::FlushUploads(VoxelRaytracer3D* /*raytracer*/) {
+// Walk one cascade's whole window: refresh distances, collect work.
+// ============================================================
+void ChunkStreamingManager::ScanCascade(Cascade& c, std::vector<BuildRequest>& out) {
+    bool skipped_retry = false;
+    for (int iz = 0; iz < kWindow[2]; ++iz) {
+        for (int iy = 0; iy < kWindow[1]; ++iy) {
+            for (int ix = 0; ix < kWindow[0]; ++ix) {
+                const ChunkKey key{ static_cast<ChunkKeyType>(c.floor_[0] + ix),
+                                    static_cast<ChunkKeyType>(c.floor_[1] + iy),
+                                    static_cast<ChunkKeyType>(c.floor_[2] + iz),
+                                    static_cast<ChunkKeyType>(c.index) };
+                const uint32_t phys = PhysicalSuperChunkIndex(key);
+                Slot& s = c.slots[phys];
+                const bool resident = s.loaded && s.key == key;
+
+                const float dist = ChunkDistance(key);
+                if (resident) s.distance = dist;
+                const float lod_f = LodFloat(dist);
+
+                int want = 0;
+                bool bootstrap = false;
+                const bool covered = IsCoveredByFinerCascade(key);
+                if (s.key == key && frame_ < s.retry_frame) { skipped_retry = true; continue; }
+                if (!PlanLod(resident ? &s : nullptr, c.index, covered, lod_f, want, bootstrap)) {
+                    s.provisional = false;   // a stand-in that already has its canonical LOD is final
+                    continue;
+                }
+                if (!in_flight_.empty() && in_flight_.count(key)) continue;
+                out.push_back({ key, want, ChunkPriority(key, dist, !resident), !resident, bootstrap });
+            }
+        }
+    }
+    // Chunks refused by the pool come back after their back-off; keep looking at this cascade.
+    if (skipped_retry) c.backlog = true;
+}
+
+// ============================================================
+void ChunkStreamingManager::UpdateCamera(double cam_x, double cam_y, double cam_z, float3 cam_fwd) {
     WaitForPinnedCopies();
-    // Drain all completed chunk builds from the upload queue.
-    // Completed chunks that are now out of render distance are dropped.
-    std::vector<ChunkBuildResult> results;
+    ++frame_;
+    UpdatePoolPressure();
+
+    cam_pos_[0] = cam_x; cam_pos_[1] = cam_y; cam_pos_[2] = cam_z;
+    cam_fwd_ = cam_fwd;
+    camera_valid_ = true;
+
+    // Smoothed camera velocity -> look-ahead position.  LOD, priority and scanning use it, so
+    // chunks refine before the camera gets there; windows and eviction stay on the real position.
+    {
+        const auto now = std::chrono::steady_clock::now();
+        if (have_prev_cam_) {
+            const double dt = std::chrono::duration<double>(now - last_camera_time_).count();
+            double step2 = 0.0;
+            for (int a = 0; a < 3; ++a) { const double d = cam_pos_[a] - prev_cam_[a]; step2 += d * d; }
+            if (dt > 1e-4 && step2 < 4096.0 * 4096.0) {
+                constexpr double kAlpha = 0.25;
+                for (int a = 0; a < 3; ++a)
+                    vel_[a] += ((cam_pos_[a] - prev_cam_[a]) / dt - vel_[a]) * kAlpha;
+            } else if (dt > 1e-4) {
+                // Teleport: the old velocity says nothing about the new place.
+                for (int a = 0; a < 3; ++a) vel_[a] = 0.0;
+            }
+        }
+        double speed2 = 0.0;
+        for (int a = 0; a < 3; ++a) speed2 += vel_[a] * vel_[a];
+        vel_zero_ = speed2 < 1.0;   // below 1 unit/s: stopped, predict exactly the real position
+        if (vel_zero_) for (int a = 0; a < 3; ++a) vel_[a] = 0.0;
+        double ahead2 = 0.0, ahead[3];
+        for (int a = 0; a < 3; ++a) { ahead[a] = vel_[a] * PREDICT_SECONDS; ahead2 += ahead[a] * ahead[a]; }
+        const double scale = ahead2 > PREDICT_MAX_DISTANCE * PREDICT_MAX_DISTANCE
+                           ? PREDICT_MAX_DISTANCE / std::sqrt(ahead2) : 1.0;
+        for (int a = 0; a < 3; ++a) {
+            pred_pos_[a] = cam_pos_[a] + ahead[a] * scale;
+            prev_cam_[a] = cam_pos_[a];
+        }
+        have_prev_cam_ = true;
+        last_camera_time_ = now;
+    }
+
+    // Windows follow the camera; evict resident chunks that left theirs.
+    for (Cascade& c : cascades_) {
+        int64_t f[3];
+        for (int a = 0; a < 3; ++a)
+            f[a] = static_cast<int64_t>(std::floor(cam_pos_[a] / c.sc_size));
+        const bool changed = !c.window_valid || f[0] != c.floor_[0] || f[1] != c.floor_[1] || f[2] != c.floor_[2];
+        if (!changed) continue;
+        for (int a = 0; a < 3; ++a) c.floor_[a] = f[a];
+        c.window_valid = true;
+        for (uint32_t phys = 0; phys < SC_TOTAL; ++phys) {
+            Slot& s = c.slots[phys];
+            if (s.loaded && !IsWithinStreamBounds(s.key)) EvictSlot(c, phys);
+        }
+    }
+
+    // Stop builds that are no longer useful.
+    {
+        std::lock_guard<std::mutex> lk(build_state_mutex_);
+        for (const auto& key : building_) {
+            if (!IsWithinStreamBounds(key)) cancel_requested_.insert(key);
+        }
+    }
+
+    // Scan cascades that may have new work: the camera moved noticeably, the LOD bias changed, or
+    // there is something to look at again (a chunk to refine, a pool refusal to retry).  Every cascade
+    // keeps its own candidate heap, so a finer cascade can never starve a coarser one.
+    for (Cascade& c : cascades_) {
+        const double thr = c.sc_size * kRescanFraction;
+        const double dx = std::fabs(pred_pos_[0] - c.scan_cam[0]);
+        const double dy = std::fabs(pred_pos_[1] - c.scan_cam[1]);
+        const double dz = std::fabs(pred_pos_[2] - c.scan_cam[2]);
+        // Once the camera has stopped, rescan at its exact final position (the prediction has
+        // decayed to it), however small the last step was.
+        const bool moved = !c.scanned || dx > thr || dy > thr || dz > thr ||
+                           (vel_zero_ && (dx > 0.0 || dy > 0.0 || dz > 0.0));
+        const bool look_again = c.backlog && c.pending.empty() && frame_ >= c.next_backlog_scan;
+        if (!(moved || look_again || c.scan_bias != lod_bias_)) continue;
+
+        c.backlog = false;
+        c.pending.clear();
+        ScanCascade(c, c.pending);
+        std::make_heap(c.pending.begin(), c.pending.end());
+        c.scanned = true;
+        for (int a = 0; a < 3; ++a) c.scan_cam[a] = pred_pos_[a];
+        c.scan_bias = lod_bias_;
+        c.next_backlog_scan = frame_ + 4;
+    }
+
+    // Re-score the queued (not yet building) requests with the new camera, drop the stale ones,
+    // then let the best candidates of all cascades take the free places (and the places of
+    // queued requests that rank lower).  A request's LOD follows the camera until a worker
+    // picks it up.
+    {
+        std::lock_guard<std::mutex> lk(build_queue_mutex_);
+        std::vector<BuildRequest> kept;
+        kept.reserve(MAX_QUEUED_CHUNKS + 1);
+        while (!build_queue_.empty()) {
+            BuildRequest req = build_queue_.top();
+            build_queue_.pop();
+            if (!IsWithinStreamBounds(req.key)) {
+                in_flight_.erase(req.key);
+                continue;
+            }
+            const Slot& s = cascades_[req.key.c].slots[PhysicalSuperChunkIndex(req.key)];
+            const bool resident = s.loaded && s.key == req.key;
+            const float dist = ChunkDistance(req.key);
+            const float lod_f = LodFloat(dist);
+            const bool covered = IsCoveredByFinerCascade(req.key);
+            int want = 0;
+            bool bootstrap = false;
+            if (!PlanLod(resident ? &s : nullptr, req.key.c, covered, lod_f, want, bootstrap)) {
+                in_flight_.erase(req.key);
+                continue;
+            }
+            req.lod = want;
+            req.bootstrap = bootstrap;
+            req.first_load = !resident;
+            req.priority = ChunkPriority(req.key, dist, req.first_load);
+            auto it = in_flight_.find(req.key);
+            if (it != in_flight_.end()) it->second.lod = req.lod;
+            kept.push_back(req);
+        }
+
+        // Places left for queued requests: the rest is building or waiting for integration.
+        const size_t others = in_flight_.size() - kept.size();
+        const size_t limit = MAX_QUEUED_CHUNKS > others ? MAX_QUEUED_CHUNKS - others : 0;
+        const auto weaker = [](const BuildRequest& a, const BuildRequest& b) { return a.priority < b.priority; };
+        std::sort(kept.begin(), kept.end(), weaker);   // weakest first
+
+        while (true) {
+            Cascade* best = nullptr;
+            for (Cascade& c : cascades_)
+                if (!c.pending.empty() && (!best || c.pending.front().priority > best->pending.front().priority))
+                    best = &c;
+            if (!best) break;
+
+            const bool full = kept.size() >= limit;
+            if (full && (kept.empty() || best->pending.front().priority <= kept.front().priority)) break;
+
+            BuildRequest req = best->pending.front();
+            std::pop_heap(best->pending.begin(), best->pending.end());
+            best->pending.pop_back();
+
+            // The candidate may be outdated: re-check it against the current state.
+            if (!IsWithinStreamBounds(req.key) || in_flight_.count(req.key)) continue;
+            const Slot& s = best->slots[PhysicalSuperChunkIndex(req.key)];
+            const bool resident = s.loaded && s.key == req.key;
+            if (s.key == req.key && frame_ < s.retry_frame) { best->backlog = true; continue; }
+            const float dist = ChunkDistance(req.key);
+            int want = 0;
+            bool bootstrap = false;
+            if (!PlanLod(resident ? &s : nullptr, req.key.c, IsCoveredByFinerCascade(req.key), LodFloat(dist),
+                         want, bootstrap))
+                continue;
+            req.lod = want;
+            req.bootstrap = bootstrap;
+            req.first_load = !resident;
+            req.priority = ChunkPriority(req.key, dist, req.first_load);
+
+            if (full) {
+                // Make room: the weakest queued request goes back to its cascade's candidates.
+                Cascade& back = cascades_[kept.front().key.c];
+                in_flight_.erase(kept.front().key);
+                back.pending.push_back(kept.front());
+                std::push_heap(back.pending.begin(), back.pending.end());
+                kept.erase(kept.begin());
+            }
+            kept.insert(std::lower_bound(kept.begin(), kept.end(), req, weaker), req);
+            in_flight_[req.key] = { req.lod };
+        }
+
+        for (const auto& req : kept) build_queue_.push(req);
+    }
+    build_queue_cv_.notify_all();
+}
+
+// ============================================================
+bool ChunkStreamingManager::FlushUploads() {
+    WaitForPinnedCopies();
+
     {
         std::lock_guard<std::mutex> lk(upload_queue_mutex_);
         while (!upload_queue_.empty()) {
-            results.push_back(std::move(upload_queue_.front()));
+            pending_results_.push_back(std::move(upload_queue_.front()));
             upload_queue_.pop();
         }
     }
 
-    ChunkKey cam_sc;
-    {
-        std::lock_guard<std::mutex> lk(cam_mutex_);
-        cam_sc = cam_sc_snapshot_;
-    }
+    uint32_t chunks = 0;
+    uint64_t words = 0;
+    const auto flush_start = std::chrono::steady_clock::now();
+    while (!pending_results_.empty() && chunks < MAX_INTEGRATE_CHUNKS_PER_FRAME &&
+           (chunks == 0 || (words < MAX_INTEGRATE_WORDS_PER_FRAME &&
+                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - flush_start).count()
+                                < INTEGRATE_BUDGET_MS))) {
+        ChunkBuildResult r = std::move(pending_results_.front());
+        pending_results_.pop_front();
 
-    for (auto& r : results) {
-        if (!IsWithinStreamBounds(r.key, cam_sc)) {
-            continue;
+        // The key stays owned until its result is consumed, so a stale result can
+        // never race a newer request for the same chunk.
+        in_flight_.erase(r.key);
+        if (r.canceled || !camera_valid_ || !IsWithinStreamBounds(r.key)) continue;
+
+        const Slot& s = cascades_[r.key.c].slots[PhysicalSuperChunkIndex(r.key)];
+        const bool resident = s.loaded && s.key == r.key;
+        if (resident) {
+            if (r.lod == s.lod) continue;
+            if (!LodAcceptable(LodFloat(ChunkDistance(r.key)), r.key.c, IsCoveredByFinerCascade(r.key), r.lod)) continue;
         }
         IntegrateResult(r);
+        ++chunks;
+        words += r.data.words.size();
     }
 
-    // Upload if chunks changed this frame OR a background DF rebuild finished
-    bool df_ready = false;
-    {
-        std::lock_guard<std::mutex> lk(df_mutex_);
-        df_ready = df_result_ready_;
-    }
-
-    if (gpu_state_dirty_ || df_ready) {
-        UploadGPUState();
-        gpu_state_dirty_ = false;
-        return true;
-    }
-    return false;
+    UploadGPUState();
+    return chunks > 0;
 }
 
 // ============================================================
-void ChunkStreamingManager::WaitForInitialChunks(VoxelRaytracer3D* raytracer,
-                                                  double cam_x, double cam_y, double cam_z, int min_chunks) {
-    std::cout << "[Streaming] Waiting for " << min_chunks << " initial chunks...\n";
-    while (static_cast<int>(loaded_.size()) < min_chunks) {
+void ChunkStreamingManager::WaitForInitialChunks(double cam_x, double cam_y, double cam_z,
+                                                  int radius_sc, double timeout_seconds) {
+    std::cout << "[Streaming] Waiting for chunks within " << radius_sc << " SC of the camera...\n";
+    const auto t0 = std::chrono::steady_clock::now();
+    const Cascade& c0 = cascades_[0];
+    while (true) {
         UpdateCamera(cam_x, cam_y, cam_z, {0.f, 0.f, 1.f});
-        FlushUploads(raytracer);
+        FlushUploads();
+
+        bool ready = true;
+        for (int dz = -radius_sc; dz <= radius_sc && ready; ++dz)
+            for (int dy = -radius_sc; dy <= radius_sc && ready; ++dy)
+                for (int dx = -radius_sc; dx <= radius_sc && ready; ++dx) {
+                    const ChunkKey key{
+                        static_cast<ChunkKeyType>(c0.floor_[0] + kHalfX + dx),
+                        static_cast<ChunkKeyType>(c0.floor_[1] + kHalfY + dy),
+                        static_cast<ChunkKeyType>(c0.floor_[2] + kHalfZ + dz), 0};
+                    const Slot& s = c0.slots[PhysicalSuperChunkIndex(key)];
+                    if (!(s.loaded && s.key == key)) ready = false;
+                }
+        if (ready) break;
+        if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > timeout_seconds) {
+            std::cout << "[Streaming] Initial chunk wait timed out\n";
+            break;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(4));
     }
-    std::cout << "[Streaming] " << loaded_.size() << " chunks loaded.\n";
+    const StreamingStats st = GetStats();
+    std::cout << "[Streaming] " << st.loaded << " chunks loaded.\n";
+}
+
+// ============================================================
+// Per-frame table for the tracer.
+// ============================================================
+CascadeTable ChunkStreamingManager::BuildCascadeTable(double cam_x, double cam_y, double cam_z) const {
+    CascadeTable table{};
+    table.pool = d_pool_;
+    table.dims = make_int3(static_cast<int>(LR_DIM_X), static_cast<int>(LR_DIM_Y), static_cast<int>(LR_DIM_Z));
+    table.brick_dim = STREAM_BRICK_DIM;
+    table.count = static_cast<int>(cascades_.size());
+
+    const double cam[3] = {cam_x, cam_y, cam_z};
+    for (size_t k = 0; k < cascades_.size(); ++k) {
+        const Cascade& c = cascades_[k];
+        CascadeView& v = table.view[k];
+        v.occupancy = c.d_lowres_bits;
+        v.indices = c.d_cell_index;
+        v.dist = c.d_dist_field;
+        v.sc_dist = c.d_sc_dist;
+        v.sc_lod = c.d_sc_lod;
+        v.scale = static_cast<float>(c.scale);
+        v.y_max_rel = static_cast<float>(Terrain::ContentMaxY(c.index) - cam_y);
+
+        int offset[3];
+        float origin[3];
+        for (int a = 0; a < 3; ++a) {
+            // Camera inside the window's centre super-chunk; its position there in grid units
+            // (an SC is 256 grid units in every cascade) is computed in double.
+            const int64_t f = static_cast<int64_t>(std::floor(cam[a] / c.sc_size));
+            const double within = cam[a] - static_cast<double>(f) * c.sc_size;
+            origin[a] = static_cast<float>(within / c.scale + kHalf[a] * static_cast<double>(SC_VOXEL_DIM));
+            const int64_t w = kWindow[a];
+            offset[a] = static_cast<int>(((f % w) + w) % w) * static_cast<int>(SC_BRICK_DIM);
+        }
+        v.cell_offset = make_int3(offset[0], offset[1], offset[2]);
+        v.origin = make_float3(origin[0], origin[1], origin[2]);
+    }
+    return table;
+}
+
+StreamingStats ChunkStreamingManager::GetStats() const {
+    StreamingStats st;
+    st.cascades = static_cast<uint32_t>(cascades_.size());
+    st.total_chunks = st.cascades * SC_TOTAL;
+    st.distance_field_valid = true;
+    for (const Cascade& c : cascades_) {
+        for (const Slot& s : c.slots) {
+            if (!s.loaded) {
+                if (s.retry_frame > frame_) ++st.starved;
+                continue;
+            }
+            ++st.loaded;
+            ++st.loaded_per_lod[s.lod];
+            ++st.loaded_per_cascade[c.index];
+            st.data_bricks += s.data_bricks;
+            st.solid_bricks += s.solid_bricks;
+        }
+        if (c.df_all_ones) st.distance_field_valid = false;
+    }
+    st.in_flight = static_cast<uint32_t>(in_flight_.size());
+    {
+        std::lock_guard<std::mutex> lk(build_queue_mutex_);
+        st.queued = static_cast<uint32_t>(build_queue_.size());
+    }
+    for (const Cascade& c : cascades_) st.queued += static_cast<uint32_t>(c.pending.size());
+    st.pool_used_words = pool_used_words_;
+    st.pool_total_words = pool_words_;
+    st.lod_bias = lod_bias_;
+    return st;
 }
 
 // ============================================================
 // Internal: worker thread
 // ============================================================
 void ChunkStreamingManager::WorkerThread() {
+#ifdef _WIN32
+    // Generation must never steal time slices from the render thread.
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
     while (!shutdown_.load(std::memory_order_relaxed)) {
-        ChunkKey key;
+        BuildRequest req;
         {
             std::unique_lock<std::mutex> lk(build_queue_mutex_);
             build_queue_cv_.wait(lk, [this] {
@@ -521,153 +799,42 @@ void ChunkStreamingManager::WorkerThread() {
             });
             if (shutdown_.load(std::memory_order_relaxed)) break;
             if (build_queue_.empty()) continue;
-            key = build_queue_.top().key;
+            req = build_queue_.top();
             build_queue_.pop();
+            // Marked while still holding the queue lock so the main thread never
+            // sees a request that is neither queued nor building.
+            std::lock_guard<std::mutex> bk(build_state_mutex_);
+            building_.insert(req.key);
+            cancel_requested_.erase(req.key);
         }
+
+        ChunkBuildResult result = BuildChunk(req.key, req.lod);
+        result.bootstrap = req.bootstrap;
 
         {
             std::lock_guard<std::mutex> lk(build_state_mutex_);
-            building_.insert(key);
-            cancel_requested_.erase(key);
+            building_.erase(req.key);
+            cancel_requested_.erase(req.key);
         }
-
-        ChunkBuildResult result = BuildChunk(key);
-
-        {
-            std::lock_guard<std::mutex> lk(build_state_mutex_);
-            building_.erase(key);
-            cancel_requested_.erase(key);
-        }
-
         {
             std::lock_guard<std::mutex> lk(upload_queue_mutex_);
             upload_queue_.push(std::move(result));
         }
-        {
-            std::lock_guard<std::mutex> lk(in_flight_mutex_);
-            in_flight_.erase(key);
-        }
     }
 }
 
-// ============================================================
-// Internal: build one super-chunk on a worker thread
-// Terrain is identical to the PopulateVoxels GPU kernel:
-//   height(x,z) = (repeaterPerlin(x*0.001,0,z*0.001,...)*0.5+0.5)*512
-//   solid iff world_y <= height
-// Optimisation: compute height once per (x,z) column to avoid
-// 32 redundant noise evaluations per Y-voxel.
-// ============================================================
-ChunkBuildResult ChunkStreamingManager::BuildChunk(const ChunkKey& key) {
+ChunkBuildResult ChunkStreamingManager::BuildChunk(const ChunkKey& key, int lod) {
     ChunkBuildResult result;
     result.key = key;
-    result.local_brick_seq.assign(BRICKS_PER_SC, UINT32_MAX);
-
-    if (IsBuildCancelled(key)) {
-        result.canceled = true;
-        return result;
-    }
-
-    // World-space voxel origin of this super-chunk.
-    // Signed: a negative chunk key must not wrap through uint32.
-    const int64_t wx0 = static_cast<int64_t>(key.x) * static_cast<int64_t>(SC_VOXEL_DIM);
-    const int64_t wy0 = static_cast<int64_t>(key.y) * static_cast<int64_t>(SC_VOXEL_DIM);
-    const int64_t wz0 = static_cast<int64_t>(key.z) * static_cast<int64_t>(SC_VOXEL_DIM);
-
-    // Precompute 2D height map for the SC's XZ footprint (256x256 values)
-    // stored as heights[sc_local_z * SC_VOXEL_DIM + sc_local_x]
-    static thread_local std::vector<float> heights;
-    const uint32_t hmap_size = SC_VOXEL_DIM * SC_VOXEL_DIM;
-    heights.resize(hmap_size);
-
-    for (uint32_t lz = 0; lz < SC_VOXEL_DIM; ++lz) {
-        if (IsBuildCancelled(key)) {
-            result.canceled = true;
-            return result;
-        }
-        for (uint32_t lx = 0; lx < SC_VOXEL_DIM; ++lx) {
-            const int64_t sample_x = wx0 + static_cast<int64_t>(lx);
-            const int64_t sample_z = wz0 + static_cast<int64_t>(lz);
-            // Keep the historical float scale near the origin so terrain is unchanged.
-            // Far from the origin, scale in double first — float32 can no longer
-            // represent neighboring voxels, which makes the heightfield swim.
-            float wx, wz;
-            constexpr int64_t kExactFloat = 16777216;
-            if (sample_x >= -kExactFloat && sample_x <= kExactFloat &&
-                sample_z >= -kExactFloat && sample_z <= kExactFloat) {
-                wx = static_cast<float>(sample_x) * 0.001f;
-                wz = static_cast<float>(sample_z) * 0.001f;
-            } else {
-                wx = static_cast<float>(static_cast<double>(sample_x) * 0.001);
-                wz = static_cast<float>(static_cast<double>(sample_z) * 0.001);
-            }
-            // Match PopulateVoxels exactly: noise at (fx, 0, fz)
-            const float n = CPUNoise::repeaterPerlin(wx, 0.f, wz, 1.f,
-                                                     0x71889283, 32, 2.f, 0.5f);
-            heights[lz * SC_VOXEL_DIM + lx] = std::max((n * 0.5f + 0.5f) * 512.f, 0.f);
-        }
-    }
-
-    // Build each brick in the super-chunk
-    uint32_t seq_idx = 0;
-    static thread_local std::vector<uint32_t> brick_buf;
-    brick_buf.resize(brick_words_);
-
-    for (uint32_t lbz = 0; lbz < SC_BRICK_DIM; ++lbz) {
-        if (IsBuildCancelled(key)) {
-            result.canceled = true;
-            return result;
-        }
-        for (uint32_t lby = 0; lby < SC_BRICK_DIM; ++lby) {
-            for (uint32_t lbx = 0; lbx < SC_BRICK_DIM; ++lbx) {
-                const uint32_t local_brick_idx =
-                    lbx + lby * SC_BRICK_DIM + lbz * SC_BRICK_DIM * SC_BRICK_DIM;
-
-                // World-space voxel origin of this brick
-                const int64_t bwy = wy0 + static_cast<int64_t>(lby) * STREAM_BRICK_DIM;
-
-                std::fill(brick_buf.begin(), brick_buf.end(), 0u);
-                bool any = false;
-                BrickBounds bounds{STREAM_BRICK_DIM, STREAM_BRICK_DIM, STREAM_BRICK_DIM, 0u, 0u, 0u};
-
-                for (uint32_t dvz = 0; dvz < STREAM_BRICK_DIM; ++dvz) {
-                    for (uint32_t dvy = 0; dvy < STREAM_BRICK_DIM; ++dvy) {
-                        // Height row for this z column
-                        const uint32_t lz = lbz * STREAM_BRICK_DIM + dvz;
-                        const float* hrow = heights.data() + lz * SC_VOXEL_DIM
-                                            + lbx * STREAM_BRICK_DIM;
-                        const double world_y = static_cast<double>(bwy + static_cast<int64_t>(dvy));
-
-                        for (uint32_t dvx = 0; dvx < STREAM_BRICK_DIM; ++dvx) {
-                            if (world_y <= static_cast<double>(hrow[dvx])) {
-                                const uint32_t lo = GetSampleIndex(
-                                    dvx, dvy, dvz,
-                                    STREAM_BRICK_DIM, STREAM_BRICK_DIM);
-                                brick_buf[lo >> 5] |= 1u << (lo & 31);
-                                any = true;
-                                bounds.min_x = std::min(bounds.min_x, static_cast<uint8_t>(dvx));
-                                bounds.min_y = std::min(bounds.min_y, static_cast<uint8_t>(dvy));
-                                bounds.min_z = std::min(bounds.min_z, static_cast<uint8_t>(dvz));
-                                bounds.max_x = std::max(bounds.max_x, static_cast<uint8_t>(dvx));
-                                bounds.max_y = std::max(bounds.max_y, static_cast<uint8_t>(dvy));
-                                bounds.max_z = std::max(bounds.max_z, static_cast<uint8_t>(dvz));
-                            }
-                        }
-                    }
-                }
-
-                if (any) {
-                    result.local_brick_seq[local_brick_idx] = seq_idx++;
-                    result.brick_data.insert(
-                        result.brick_data.end(),
-                        brick_buf.begin(), brick_buf.end());
-                    result.brick_bounds.push_back(bounds);
-                }
-            }
-        }
-    }
-
-    result.occupied_count = seq_idx;
+    result.lod = lod;
+    // Keys carry the window offset; the generator works in true super-chunk coordinates.
+    Terrain::BuildSuperChunk(
+        static_cast<int64_t>(key.x) - kHalfX,
+        static_cast<int64_t>(key.y) - kHalfY,
+        static_cast<int64_t>(key.z) - kHalfZ,
+        key.c, lod, result.data,
+        [this, &key]() { return IsBuildCancelled(key); });
+    result.canceled = result.data.canceled;
     return result;
 }
 
@@ -676,289 +843,444 @@ bool ChunkStreamingManager::IsBuildCancelled(const ChunkKey& key) {
     return cancel_requested_.count(key) != 0;
 }
 
-void ChunkStreamingManager::RequestBuildCancel(const ChunkKey& key) {
-    std::lock_guard<std::mutex> lk(build_state_mutex_);
-    if (building_.count(key)) {
-        cancel_requested_.insert(key);
+// ============================================================
+// Pool allocation (words). Under pressure, chunks farther than the requester
+// are evicted first; if nothing is farther the request fails.
+// ============================================================
+bool ChunkStreamingManager::EvictFarthestBeyond(float distance) {
+    // Candidates are collected once per frame into a max-heap (farthest first), so a burst of
+    // refused allocations costs one pass over the windows instead of one per eviction.
+    if (victims_frame_ != frame_) {
+        victims_.clear();
+        for (Cascade& c : cascades_) {
+            for (uint32_t i = 0; i < SC_TOTAL; ++i) {
+                const Slot& s = c.slots[i];
+                if (s.loaded && s.words > 0)
+                    victims_.push_back({ s.distance, static_cast<uint32_t>(c.index), i });
+            }
+        }
+        std::make_heap(victims_.begin(), victims_.end(),
+                       [](const Victim& a, const Victim& b) { return a.distance < b.distance; });
+        victims_frame_ = frame_;
+    }
+    auto farther = [](const Victim& a, const Victim& b) { return a.distance < b.distance; };
+    while (!victims_.empty()) {
+        std::pop_heap(victims_.begin(), victims_.end(), farther);
+        const Victim v = victims_.back();
+        victims_.pop_back();
+        Cascade& c = cascades_[v.cascade];
+        const Slot& s = c.slots[v.phys];
+        if (!s.loaded || s.words == 0) continue;          // already gone
+        if (v.distance <= distance) {                      // nothing is farther than the requester
+            victims_.push_back(v);
+            std::push_heap(victims_.begin(), victims_.end(), farther);
+            return false;
+        }
+        EvictSlot(c, v.phys);
+        return true;
+    }
+    return false;
+}
+
+uint32_t ChunkStreamingManager::AllocWords(uint32_t count, float requester_distance) {
+    while (true) {
+        const uint32_t base = AllocContig(count);
+        if (base != UINT32_MAX) return base;
+        if (!EvictFarthestBeyond(requester_distance)) return UINT32_MAX;
     }
 }
 
+void ChunkStreamingManager::FreeBlocks(Slot& s) {
+    for (const FreeRange& b : s.blocks) FreeContig(b.start, b.length);
+    pool_used_words_ -= s.words;
+    s.blocks.clear();
+    s.words = 0;
+}
+
 // ============================================================
-// Internal: integrate a completed SC into CPU shadow state
+// Internal: integrate a completed SC into CPU shadow state + GPU pool
 // ============================================================
-void ChunkStreamingManager::IntegrateResult(const ChunkBuildResult& result) {
-    if (result.canceled) return;
+void ChunkStreamingManager::IntegrateResult(ChunkBuildResult& result) {
+    const ChunkKey& key = result.key;
+    Cascade& c = cascades_[key.c];
+    const uint32_t phys = PhysicalSuperChunkIndex(key);
+    Slot* s = &c.slots[phys];
+    if (s->loaded && !(s->key == key)) EvictSlot(c, phys);
 
-    // Discard if already loaded (duplicate delivery from in-flight requeue)
-    if (loaded_.count(result.key)) return;
+    const Terrain::SuperChunkData& d = result.data;
+    const bool swap = s->loaded;   // same chunk, new LOD
+    const uint32_t tile_base = phys * BRICKS_PER_SC;
+    const uint32_t word_count = static_cast<uint32_t>(d.words.size());
+    const float dist = ChunkDistance(key);
 
-    const uint32_t occupied = result.occupied_count;
-    uint32_t base_slot = 0;
-
-    if (occupied > 0) {
-        base_slot = AllocContig(occupied);
-        if (base_slot == UINT32_MAX) {
-            // Should be unreachable with MAX_POOL_BRICKS sized to world upper bound.
-            // Keep this as a fail-safe to avoid writing invalid GPU addresses.
-            return;
-        }
-
-        // Upload all brick data in one contiguous cudaMemcpy
-        cudaMemcpy(
-            d_pool_data_ + static_cast<size_t>(base_slot) * brick_words_,
-            result.brick_data.data(),
-            result.brick_data.size() * sizeof(uint32_t),
-            cudaMemcpyHostToDevice);
-        cudaMemcpy(
-            d_brick_bounds_ + base_slot,
-            result.brick_bounds.data(),
-            result.brick_bounds.size() * sizeof(BrickBounds),
-            cudaMemcpyHostToDevice);
+    // A swap that makes a previously empty cell occupied invalidates the distance field.
+    bool unsafe = false;
+    if (swap) {
+        for (uint32_t lbz = 0; lbz < SC_BRICK_DIM && !unsafe; ++lbz)
+            for (uint32_t lby = 0; lby < SC_BRICK_DIM && !unsafe; ++lby)
+                for (uint32_t lbx = 0; lbx < SC_BRICK_DIM; ++lbx) {
+                    const uint32_t li = lbx + lby * SC_BRICK_DIM + lbz * SC_BRICK_DIM * SC_BRICK_DIM;
+                    if (d.cell[li] != Terrain::CELL_EMPTY &&
+                        c.pin_cell_index[tile_base + Morton3D_8(lbx, lby, lbz)] == BRICK_EMPTY) {
+                        unsafe = true;
+                        break;
+                    }
+                }
     }
 
-    // Update pinned indices, packed lr_bits, and occupancy for each brick in this SC
-    auto phys_slot = virtualMap.GetPhysicalSlot({ static_cast<int>(result.key.x), static_cast<int>(result.key.y), static_cast<int>(result.key.z)});
-    const uint32_t bx0 = phys_slot[0] * SC_BRICK_DIM;
-    const uint32_t by0 = phys_slot[1] * SC_BRICK_DIM;
-    const uint32_t bz0 = phys_slot[2] * SC_BRICK_DIM;
+    // The chunk's bricks go to the pool in blocks of whole bricks (all bricks of a chunk have the
+    // same record size), so any set of free ranges that fits them will do.
+    const uint32_t record = 1u + Terrain::BrickDataWords(result.lod);
+    const uint32_t bricks_total = word_count / record;
+    const uint32_t bricks_per_block = std::max(1u, MAX_POOL_BLOCK_WORDS / record);
+    std::vector<FreeRange> blocks;
+    auto allocateAll = [&]() {
+        blocks.clear();
+        for (uint32_t b = 0; b < bricks_total; b += bricks_per_block) {
+            const uint32_t n = std::min(bricks_per_block, bricks_total - b) * record;
+            const uint32_t base = AllocWords(n, dist);
+            if (base == UINT32_MAX) {
+                for (const FreeRange& r : blocks) FreeContig(r.start, r.length);
+                blocks.clear();
+                return false;
+            }
+            blocks.push_back({ base, n });
+        }
+        return true;
+    };
 
+    if (word_count > 0) {
+        bool ok = allocateAll();
+        bool freed_old = false;
+        if (!ok && swap && s->words > 0 && word_count <= s->words) {
+            // The new data is not larger than the old: the old storage can host it.
+            FreeBlocks(*s);
+            freed_old = true;
+            ok = allocateAll();
+        }
+        if (!ok) {
+            s->fail_count = std::min(s->fail_count + 1u, 5u);
+            s->retry_frame = frame_ + (30ull << s->fail_count);
+            ++pressure_events_;
+            // A refinement that does not fit leaves the existing (valid) data in place; anything
+            // else is left unloaded and retried after an exponential back-off.
+            if (swap && !freed_old) return;
+            if (s->loaded) EvictSlot(c, phys);
+            s->key = key;
+            return;
+        }
+        for (size_t i = 0; i < blocks.size(); ++i) {
+            cudaMemcpy(d_pool_ + blocks[i].start, d.words.data() + i * bricks_per_block * record,
+                       static_cast<size_t>(blocks[i].length) * sizeof(uint32_t), cudaMemcpyHostToDevice);
+        }
+    }
+
+    if (swap) FreeBlocks(*s);
+
+    bool was_loaded = false;
     {
         std::lock_guard<std::mutex> occ_lk(occ_mutex_);
+        was_loaded = c.sc_loaded[phys] != 0;
         for (uint32_t lbz = 0; lbz < SC_BRICK_DIM; ++lbz) {
             for (uint32_t lby = 0; lby < SC_BRICK_DIM; ++lby) {
                 for (uint32_t lbx = 0; lbx < SC_BRICK_DIM; ++lbx) {
-                    const uint32_t li =
-                        lbx + lby * SC_BRICK_DIM + lbz * SC_BRICK_DIM * SC_BRICK_DIM;
-                    const uint32_t lr_idx = GetSampleIndex(
-                        bx0 + lbx, by0 + lby, bz0 + lbz, LR_DIM_X, LR_DIM_Y);
-
-                    const uint32_t seq = result.local_brick_seq[li];
-                    if (seq == UINT32_MAX) {
-                        pin_brick_indices_[lr_idx] = UINT32_MAX;
-                        cpu_occupancy_[lr_idx]     = 0u;
-                        pin_lr_bits_[lr_idx >> 5] &= ~(1u << (lr_idx & 31u));
+                    const uint32_t li = lbx + lby * SC_BRICK_DIM + lbz * SC_BRICK_DIM * SC_BRICK_DIM;
+                    const uint32_t idx = tile_base + Morton3D_8(lbx, lby, lbz);
+                    const uint32_t cell = d.cell[li];
+                    uint32_t value;
+                    if (cell == Terrain::CELL_EMPTY) {
+                        value = BRICK_EMPTY;
+                    } else if (cell == Terrain::CELL_SOLID) {
+                        value = BRICK_SOLID;
                     } else {
-                        pin_brick_indices_[lr_idx] = base_slot + seq;
-                        cpu_occupancy_[lr_idx]     = 1u;
-                        pin_lr_bits_[lr_idx >> 5] |=  (1u << (lr_idx & 31u));
+                        const uint32_t block = (cell / record) / bricks_per_block;
+                        value = blocks[block].start + (cell - block * bricks_per_block * record);
                     }
+                    c.pin_cell_index[idx] = value;
+                    const bool occupied = value != BRICK_EMPTY;
+                    c.occupancy[idx] = occupied ? 1u : 0u;
+                    if (occupied) c.pin_lr_bits[idx >> 5] |=  (1u << (idx & 31u));
+                    else          c.pin_lr_bits[idx >> 5] &= ~(1u << (idx & 31u));
                 }
             }
         }
-
-        cpu_sc_loaded_[PhysicalSuperChunkIndex(result.key)] = true;
+        c.sc_loaded[phys] = 1u;
     }
+    const uint8_t nonempty = (d.data_bricks + d.solid_bricks) > 0 ? 1u : 0u;
+    // The super-chunk distance only depends on which chunks are loaded / non-empty.
+    if (!was_loaded || c.sc_nonempty[phys] != nonempty) c.sc_dist_dirty = true;
+    c.sc_nonempty[phys] = nonempty;
 
-    loaded_[result.key] = {base_slot, occupied};
-    gpu_state_dirty_     = true;
-    InvalidateDistanceField();
+    s->key = key;
+    s->loaded = true;
+    s->lod = result.lod;
+    s->blocks = std::move(blocks);
+    s->words = word_count;
+    s->data_bricks = d.data_bricks;
+    s->solid_bricks = d.solid_bricks;
+    s->distance = dist;
+    s->retry_frame = 0;
+    s->fail_count = 0;
+    s->provisional = result.bootstrap;
+    // A stand-in must be refined: make sure its cascade is rescanned even if the camera is still.
+    if (s->provisional) c.backlog = true;
+    pool_used_words_ += word_count;
+    c.pin_sc_lod[phys] = static_cast<uint8_t>(result.lod);
+
+    if (!c.sc_dirty[phys]) { c.sc_dirty[phys] = 1; c.dirty_list.push_back(phys); }
+
+    if (unsafe) InvalidateDistanceField(c);
+    else        RequestDistanceFieldRebuild(c);
 }
 
 // ============================================================
 // Internal: evict a super-chunk from CPU state
 // ============================================================
-void ChunkStreamingManager::EvictChunk(const ChunkKey& key) {
-    auto it = loaded_.find(key);
-    if (it == loaded_.end()) return;
+void ChunkStreamingManager::EvictSlot(Cascade& c, uint32_t phys) {
+    Slot& s = c.slots[phys];
+    if (!s.loaded) return;
 
-    const LoadedSC& lc = it->second;
-    if (lc.brick_count > 0) FreeContig(lc.base_slot, lc.brick_count);
+    FreeBlocks(s);
 
-    auto phys_slot = virtualMap.GetPhysicalSlot({ static_cast<int>(key.x), static_cast<int>(key.y), static_cast<int>(key.z) });
-    const uint32_t bx0 = phys_slot[0] * SC_BRICK_DIM;
-    const uint32_t by0 = phys_slot[1] * SC_BRICK_DIM;
-    const uint32_t bz0 = phys_slot[2] * SC_BRICK_DIM;
-
+    const uint32_t tile_base = phys * BRICKS_PER_SC;
     {
         std::lock_guard<std::mutex> occ_lk(occ_mutex_);
-        for (uint32_t lbz = 0; lbz < SC_BRICK_DIM; ++lbz) {
-            for (uint32_t lby = 0; lby < SC_BRICK_DIM; ++lby) {
-                for (uint32_t lbx = 0; lbx < SC_BRICK_DIM; ++lbx) {
-                    const uint32_t lr_idx = GetSampleIndex(
-                        bx0 + lbx, by0 + lby, bz0 + lbz, LR_DIM_X, LR_DIM_Y);
-                    pin_brick_indices_[lr_idx]    = UINT32_MAX;
-                    cpu_occupancy_[lr_idx]        = 0u;
-                    pin_lr_bits_[lr_idx >> 5] &= ~(1u << (lr_idx & 31u));
-                }
+        for (uint32_t i = 0; i < BRICKS_PER_SC; ++i) {
+            const uint32_t idx = tile_base + i;
+            c.pin_cell_index[idx] = BRICK_EMPTY;
+            c.occupancy[idx] = 0u;
+            c.pin_lr_bits[idx >> 5] &= ~(1u << (idx & 31u));
+        }
+        c.sc_loaded[phys] = 0u;
+    }
+    c.sc_nonempty[phys] = 0u;
+    c.sc_dist_dirty = true;
+
+    s.loaded = false;
+    s.data_bricks = 0;
+    s.solid_bricks = 0;
+
+    if (!c.sc_dirty[phys]) { c.sc_dirty[phys] = 1; c.dirty_list.push_back(phys); }
+    InvalidateDistanceField(c);
+}
+
+// ============================================================
+// Internal: push GPU state with async DMA from pinned memory.
+// Only dirty super-chunk tiles are copied; the distance field is a whole-array
+// copy but only when it changed.  Everything goes on the null stream, which the
+// render kernel shares, so the tracer never sees a half-applied update.
+// ============================================================
+void ChunkStreamingManager::UploadGPUState() {
+    bool any = false;
+    for (Cascade& c : cascades_) {
+        {
+            std::lock_guard<std::mutex> lk(df_mutex_);
+            if (c.df_result_ready) {
+                std::memcpy(c.pin_dist_field, c.df_result.data(), LR_TOTAL * sizeof(uint8_t));
+                c.df_result_ready = false;
+                c.df_all_ones = false;
+                c.df_gpu_dirty = true;
             }
         }
 
-        cpu_sc_loaded_[PhysicalSuperChunkIndex(key)] = false;
-    }
-
-    loaded_.erase(it);
-    gpu_state_dirty_ = true;
-    InvalidateDistanceField();
-}
-
-// ============================================================
-// Internal: push GPU state using async DMA transfers.
-// Applies a fresh DF result from the background thread if one is ready.
-// cudaMemcpyAsync on the null stream returns to the CPU immediately;
-// the GPU serialises these transfers with the subsequent render kernel
-// automatically, so no explicit stream sync is required.
-// ============================================================
-void ChunkStreamingManager::UploadGPUState() {
-    // If the DF thread has finished a rebuild, copy it to the pinned buffer
-    {
-        std::lock_guard<std::mutex> lk(df_mutex_);
-        if (df_result_ready_) {
-            std::memcpy(pin_dist_field_, df_result_.data(), LR_TOTAL * sizeof(uint8_t));
-            df_result_ready_ = false;
+        if (!c.dirty_list.empty()) {
+            std::sort(c.dirty_list.begin(), c.dirty_list.end());
+            // Each copy call costs about as much as copying a few dozen idle tiles, so runs of dirty
+            // tiles separated by small gaps go out as one copy (the gap tiles are already in sync).
+            constexpr uint32_t kMergeGap = 48;
+            size_t i = 0;
+            while (i < c.dirty_list.size()) {
+                size_t j = i;
+                while (j + 1 < c.dirty_list.size() && c.dirty_list[j + 1] - c.dirty_list[j] <= kMergeGap + 1) ++j;
+                const uint32_t first = c.dirty_list[i];
+                const uint32_t count = c.dirty_list[j] - first + 1;
+                cudaMemcpyAsync(c.d_cell_index + static_cast<size_t>(first) * BRICKS_PER_SC,
+                                c.pin_cell_index + static_cast<size_t>(first) * BRICKS_PER_SC,
+                                static_cast<size_t>(count) * BRICKS_PER_SC * sizeof(uint32_t),
+                                cudaMemcpyHostToDevice, 0);
+                cudaMemcpyAsync(c.d_lowres_bits + static_cast<size_t>(first) * (BRICKS_PER_SC / 32),
+                                c.pin_lr_bits + static_cast<size_t>(first) * (BRICKS_PER_SC / 32),
+                                static_cast<size_t>(count) * (BRICKS_PER_SC / 32) * sizeof(uint32_t),
+                                cudaMemcpyHostToDevice, 0);
+                i = j + 1;
+            }
+            cudaMemcpyAsync(c.d_sc_lod, c.pin_sc_lod, SC_TOTAL, cudaMemcpyHostToDevice, 0);
+            for (uint32_t phys : c.dirty_list) c.sc_dirty[phys] = 0;
+            c.dirty_list.clear();
+            any = true;
+        }
+        if (c.sc_dist_dirty) {
+            BuildSuperChunkDistance(c, c.pin_sc_dist);
+            cudaMemcpyAsync(c.d_sc_dist, c.pin_sc_dist, SC_TOTAL, cudaMemcpyHostToDevice, 0);
+            c.sc_dist_dirty = false;
+            any = true;
+        }
+        if (c.df_gpu_dirty) {
+            cudaMemcpyAsync(c.d_dist_field, c.pin_dist_field, LR_TOTAL * sizeof(uint8_t), cudaMemcpyHostToDevice, 0);
+            c.df_gpu_dirty = false;
+            any = true;
         }
     }
-
-    cudaMemcpyAsync(d_brick_indices_, pin_brick_indices_,
-                    LR_TOTAL  * sizeof(uint32_t), cudaMemcpyHostToDevice, 0);
-    cudaMemcpyAsync(d_dist_field_,    pin_dist_field_,
-                    LR_TOTAL  * sizeof(uint8_t),  cudaMemcpyHostToDevice, 0);
-    cudaMemcpyAsync(d_lowres_bits_,   pin_lr_bits_,
-                    lr_words_ * sizeof(uint32_t), cudaMemcpyHostToDevice, 0);
-    pinned_copy_pending_ = true;
+    if (any) pinned_copy_pending_ = true;
 }
 
 // ============================================================
-// Internal: dedicated distance-field rebuild thread.
-// Sleeps until notified, snapshots occupancy under occ_mutex_ (brief),
-// then runs the BFS without holding any lock.
+// Internal: dedicated distance-field rebuild thread (all cascades, round robin).
 // ============================================================
 void ChunkStreamingManager::DFThread() {
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
     std::vector<uint8_t> occ_snap;
-    std::vector<bool>    loaded_snap;
+    std::vector<uint8_t> loaded_snap;
+    std::vector<uint8_t> new_df;
+    size_t next = 0;
 
     while (true) {
+        Cascade* target = nullptr;
+        uint64_t epoch = 0;
         {
             std::unique_lock<std::mutex> lk(df_mutex_);
-            df_cv_.wait(lk, [this] {
-                return df_shutdown_.load(std::memory_order_relaxed)
-                    || df_rebuild_requested_;
-            });
+            auto anyRequested = [this] {
+                for (const Cascade& c : cascades_) if (c.df_rebuild_requested) return true;
+                return false;
+            };
+            df_cv_.wait(lk, [&] { return df_shutdown_.load(std::memory_order_relaxed) || anyRequested(); });
             if (df_shutdown_.load(std::memory_order_relaxed)) break;
-            df_rebuild_requested_ = false;
+            // Batch bursts of changes (a whole slab of chunks arrives together).
+            df_cv_.wait_for(lk, kDFCoalesce, [this] { return df_shutdown_.load(std::memory_order_relaxed); });
+            if (df_shutdown_.load(std::memory_order_relaxed)) break;
+
+            for (size_t n = 0; n < cascades_.size(); ++n) {
+                Cascade& c = cascades_[(next + n) % cascades_.size()];
+                if (c.df_rebuild_requested) { target = &c; break; }
+            }
+            if (!target) continue;
+            next = static_cast<size_t>(target->index) + 1;
+            target->df_rebuild_requested = false;
+            epoch = target->df_epoch;
         }
 
-        // Take a snapshot of occupancy while holding occ_mutex_ briefly
         {
             std::lock_guard<std::mutex> occ_lk(occ_mutex_);
-            occ_snap    = cpu_occupancy_;   // 262 KB copy
-            loaded_snap = cpu_sc_loaded_;   // 512-entry copy
+            occ_snap    = target->occupancy;
+            loaded_snap = target->sc_loaded;
         }
 
-        std::vector<uint8_t> new_df;
-        BuildDFFromSnapshot(occ_snap, loaded_snap, new_df);
+        BuildDF(occ_snap, loaded_snap, new_df);
 
-        // Publish only if occupancy did not change while this field was built.
-        // Otherwise the tracer would skip through voxels the snapshot missed.
-        {
-            std::lock_guard<std::mutex> lk(df_mutex_);
-            if (df_rebuild_requested_ || df_shutdown_.load(std::memory_order_relaxed))
-                continue;
-            df_result_       = std::move(new_df);
-            df_result_ready_ = true;
-        }
+        // Publish only if nothing unsafe happened meanwhile; otherwise the tracer
+        // could skip through cells that this snapshot saw as empty.
+        std::lock_guard<std::mutex> lk(df_mutex_);
+        if (df_shutdown_.load(std::memory_order_relaxed)) break;
+        if (target->df_epoch != epoch) continue;
+        target->df_result.swap(new_df);
+        target->df_result_ready = true;
     }
 }
 
 // ============================================================
-// Internal: BFS Chebyshev distance field computed from a snapshot.
-// Cells in unloaded SCs are capped at 1 so the DDA cannot skip
-// through regions we haven't streamed yet.
+// Internal: exact Chebyshev distance field from a snapshot.
+// Same topology as the tracer: every axis wraps.  Seeds are occupied cells and
+// cells of unloaded super-chunks (a ray must not skip over streaming holes);
+// unloaded cells store 1.  Distances are capped at DF_MAX_SKIP.
+// Only boundary seeds (a seed with a non-seed face neighbour) start the BFS:
+// the nearest seed of any cell can be replaced by a boundary seed at the same
+// Chebyshev distance, and interior seeds are most of the solid ground.
 // ============================================================
-void ChunkStreamingManager::BuildDFFromSnapshot(
+void ChunkStreamingManager::BuildDF(
     const std::vector<uint8_t>& occ,
-    const std::vector<bool>&    loaded,
+    const std::vector<uint8_t>& loaded,
     std::vector<uint8_t>&       out)
 {
-    // Exact Chebyshev distance on the same topology the tracer walks:
-    // X and Z wrap (sliding window stored in a fixed grid), Y does not.
-    // Unloaded super-chunks are seeds so a ray cannot skip across them into
-    // loaded terrain; their stored distance is then set to 1 so the DDA
-    // steps through unknown space one cell at a time.
-    out.assign(LR_TOTAL, 255u);
-    struct Cell { uint16_t x, y, z; };
-    std::vector<Cell> queue;
-    queue.reserve(LR_TOTAL / 8 + 1);
-
-    auto scIndex = [](int x, int y, int z) -> uint32_t {
-        const uint32_t sc_x = static_cast<uint32_t>(x) / SC_BRICK_DIM;
-        const uint32_t sc_y = static_cast<uint32_t>(y) / SC_BRICK_DIM;
-        const uint32_t sc_z = static_cast<uint32_t>(z) / SC_BRICK_DIM;
-        return sc_x + sc_y * WORLD_SC_X + sc_z * WORLD_SC_X * WORLD_SC_Y;
+    constexpr int LX = static_cast<int>(LR_DIM_X);
+    constexpr int LY = static_cast<int>(LR_DIM_Y);
+    constexpr int LZ = static_cast<int>(LR_DIM_Z);
+    struct Lin {
+        static uint32_t at(int x, int y, int z) { return static_cast<uint32_t>(x + LX * (y + LY * z)); }
     };
+    auto lin = [](int x, int y, int z) { return Lin::at(x, y, z); };
 
-    for (int z = 0; z < static_cast<int>(LR_DIM_Z); ++z) {
-        for (int y = 0; y < static_cast<int>(LR_DIM_Y); ++y) {
-            for (int x = 0; x < static_cast<int>(LR_DIM_X); ++x) {
-                const uint32_t idx = GetSampleIndex(x, y, z, LR_DIM_X, LR_DIM_Y);
-                if (occ[idx] || !loaded[scIndex(x, y, z)]) {
-                    out[idx] = 0u;
-                    queue.push_back({static_cast<uint16_t>(x), static_cast<uint16_t>(y), static_cast<uint16_t>(z)});
-                }
+    // Morton-in-tile -> local coordinates.
+    struct Local { uint8_t x, y, z; };
+    static const std::vector<Local> kLocal = [] {
+        std::vector<Local> t(BRICKS_PER_SC);
+        for (uint32_t z = 0; z < SC_BRICK_DIM; ++z)
+            for (uint32_t y = 0; y < SC_BRICK_DIM; ++y)
+                for (uint32_t x = 0; x < SC_BRICK_DIM; ++x)
+                    t[Morton3D_8(x, y, z)] = {static_cast<uint8_t>(x), static_cast<uint8_t>(y), static_cast<uint8_t>(z)};
+        return t;
+    }();
+
+    std::vector<uint8_t> seed(LR_TOTAL, 0u);   // linear layout
+    for (uint32_t t = 0; t < SC_TOTAL; ++t) {
+        const int sx = static_cast<int>(t % WORLD_SC_X) * static_cast<int>(SC_BRICK_DIM);
+        const int sy = static_cast<int>((t / WORLD_SC_X) % WORLD_SC_Y) * static_cast<int>(SC_BRICK_DIM);
+        const int sz = static_cast<int>(t / (WORLD_SC_X * WORLD_SC_Y)) * static_cast<int>(SC_BRICK_DIM);
+        const bool is_loaded = loaded[t] != 0;
+        for (uint32_t m = 0; m < BRICKS_PER_SC; ++m) {
+            const Local& l = kLocal[m];
+            seed[lin(sx + l.x, sy + l.y, sz + l.z)] = (!is_loaded || occ[t * BRICKS_PER_SC + m]) ? 1u : 0u;
+        }
+    }
+
+    std::vector<uint8_t> dist(LR_TOTAL, static_cast<uint8_t>(DF_MAX_SKIP));
+    std::vector<uint32_t> queue;
+    queue.reserve(LR_TOTAL / 16);
+
+    auto wrap = [](int v, int n) { return v < 0 ? v + n : (v >= n ? v - n : v); };
+    for (int z = 0; z < LZ; ++z) {
+        for (int y = 0; y < LY; ++y) {
+            for (int x = 0; x < LX; ++x) {
+                const uint32_t i = lin(x, y, z);
+                if (!seed[i]) continue;
+                dist[i] = 0u;
+                const bool boundary =
+                    !seed[lin(wrap(x - 1, LX), y, z)] || !seed[lin(wrap(x + 1, LX), y, z)] ||
+                    !seed[lin(x, wrap(y - 1, LY), z)] || !seed[lin(x, wrap(y + 1, LY), z)] ||
+                    !seed[lin(x, y, wrap(z - 1, LZ))] || !seed[lin(x, y, wrap(z + 1, LZ))];
+                if (boundary) queue.push_back(i);
             }
         }
     }
 
     for (size_t head = 0; head < queue.size(); ++head) {
-        const int x = queue[head].x;
-        const int y = queue[head].y;
-        const int z = queue[head].z;
-        const uint8_t base = out[GetSampleIndex(x, y, z, LR_DIM_X, LR_DIM_Y)];
-        if (base >= 254u) continue;
-        const uint8_t next = static_cast<uint8_t>(base + 1u);
+        const uint32_t i = queue[head];
+        const uint8_t next = static_cast<uint8_t>(dist[i] + 1u);
+        if (next >= DF_MAX_SKIP) continue;
+        const int x = static_cast<int>(i % LX);
+        const int y = static_cast<int>((i / LX) % LY);
+        const int z = static_cast<int>(i / (LX * LY));
         for (int dz = -1; dz <= 1; ++dz) {
+            const int nz = wrap(z + dz, LZ);
             for (int dy = -1; dy <= 1; ++dy) {
-                const int ny = y + dy;
-                if (ny < 0 || ny >= static_cast<int>(LR_DIM_Y)) continue;
+                const int ny = wrap(y + dy, LY);
                 for (int dx = -1; dx <= 1; ++dx) {
                     if (!dx && !dy && !dz) continue;
-                    int nx = x + dx;
-                    int nz = z + dz;
-                    nx %= static_cast<int>(LR_DIM_X);
-                    nz %= static_cast<int>(LR_DIM_Z);
-                    if (nx < 0) nx += static_cast<int>(LR_DIM_X);
-                    if (nz < 0) nz += static_cast<int>(LR_DIM_Z);
-                    const uint32_t ni = GetSampleIndex(nx, ny, nz, LR_DIM_X, LR_DIM_Y);
-                    if (out[ni] <= next) continue;
-                    out[ni] = next;
-                    queue.push_back({static_cast<uint16_t>(nx), static_cast<uint16_t>(ny), static_cast<uint16_t>(nz)});
+                    const uint32_t ni = lin(wrap(x + dx, LX), ny, nz);
+                    if (dist[ni] <= next) continue;
+                    dist[ni] = next;
+                    queue.push_back(ni);
                 }
             }
         }
     }
 
-    for (int z = 0; z < static_cast<int>(LR_DIM_Z); ++z) {
-        for (int y = 0; y < static_cast<int>(LR_DIM_Y); ++y) {
-            for (int x = 0; x < static_cast<int>(LR_DIM_X); ++x) {
-                if (loaded[scIndex(x, y, z)]) continue;
-                const uint32_t idx = GetSampleIndex(x, y, z, LR_DIM_X, LR_DIM_Y);
-                out[idx] = 1u;
-            }
+    out.resize(LR_TOTAL);
+    for (uint32_t t = 0; t < SC_TOTAL; ++t) {
+        const int sx = static_cast<int>(t % WORLD_SC_X) * static_cast<int>(SC_BRICK_DIM);
+        const int sy = static_cast<int>((t / WORLD_SC_X) % WORLD_SC_Y) * static_cast<int>(SC_BRICK_DIM);
+        const int sz = static_cast<int>(t / (WORLD_SC_X * WORLD_SC_Y)) * static_cast<int>(SC_BRICK_DIM);
+        const bool is_loaded = loaded[t] != 0;
+        for (uint32_t m = 0; m < BRICKS_PER_SC; ++m) {
+            const Local& l = kLocal[m];
+            out[t * BRICKS_PER_SC + m] = is_loaded ? dist[lin(sx + l.x, sy + l.y, sz + l.z)] : 1u;
         }
     }
 }
 
 // ============================================================
-// Internal: chunk priority
-// Higher priority = more urgent to build.
-// Forward-facing chunks score higher; closer chunks score higher.
-// ============================================================
-float ChunkStreamingManager::ChunkPriority(const ChunkKey& camera_sc, const ChunkKey& key) const {
-    if (!scoring_policy_) return 0.0f;
-    return scoring_policy_->Score(camera_sc, key);
-}
-
-bool ChunkStreamingManager::IsWithinRenderDistance(const ChunkKey& key, const ChunkKey& cam_sc) const {
-    //const int dx = std::abs(static_cast<int>(key.x) - static_cast<int>(cam_sc.x));
-    //const int dz = std::abs(static_cast<int>(key.z) - static_cast<int>(cam_sc.z));
-    //// Cylindrical inclusion in chunk space: radius is applied in XZ only.
-    //const int dist2 = dx * dx + dz * dz;
-    //const int radius2 = STREAM_RENDER_RADIUS_SC * STREAM_RENDER_RADIUS_SC;
-    //return dist2 <= radius2;
-    return false;
-}
-
-// ============================================================
-// Internal: contiguous slot allocator (first-fit, sorted free list)
+// Internal: contiguous word allocator (first-fit, sorted free list)
 // ============================================================
 uint32_t ChunkStreamingManager::AllocContig(uint32_t count) {
     for (auto it = free_ranges_.begin(); it != free_ranges_.end(); ++it) {
@@ -975,17 +1297,14 @@ uint32_t ChunkStreamingManager::AllocContig(uint32_t count) {
 
 void ChunkStreamingManager::FreeContig(uint32_t base, uint32_t count) {
     FreeRange nr{base, count};
-    // Insert sorted by start address
     auto it = free_ranges_.begin();
     while (it != free_ranges_.end() && it->start < base) ++it;
     auto ins = free_ranges_.insert(it, nr);
-    // Merge with successor
     auto nxt = std::next(ins);
     if (nxt != free_ranges_.end() && ins->start + ins->length == nxt->start) {
         ins->length += nxt->length;
         free_ranges_.erase(nxt);
     }
-    // Merge with predecessor
     if (ins != free_ranges_.begin()) {
         auto prv = std::prev(ins);
         if (prv->start + prv->length == ins->start) {

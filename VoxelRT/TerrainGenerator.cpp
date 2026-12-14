@@ -1,0 +1,625 @@
+#include "TerrainGenerator.h"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstring>
+
+namespace GPUDDA {
+namespace Terrain {
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// World shape parameters
+// ---------------------------------------------------------------------------
+constexpr double kHeightBase   = 256.0;   // mean ground height
+constexpr double kHeightAmp    = 800.0;   // fBm multiplier
+constexpr double kHeightWave   = 8000.0;  // wavelength of the first fBm octave
+constexpr int    kMaxOctaves   = 8;
+// Large-scale octaves (wavelength 2x, 4x, ... the base one) give the far field relief that is
+// still taller than its coarse voxels; their amplitude decays only slowly (kLowDecay per octave).
+constexpr int    kLowOctaves   = 10;
+constexpr double kLowDecay     = 0.85;
+// Every octave is clamped to [-1, 1], so |fBm| < the sum of all amplitudes (computed, not typed in).
+constexpr double HeightSumBound() {
+    double sum = 0.0, amp = 1.0;
+    for (int j = 1; j <= kLowOctaves; ++j) { amp *= kLowDecay; sum += amp; }
+    amp = 1.0;
+    for (int i = 0; i < kMaxOctaves; ++i) { sum += amp; amp *= 0.5; }
+    return sum;
+}
+constexpr double kGlobalMinH   = kHeightBase - HeightSumBound() * kHeightAmp;
+constexpr double kGlobalMaxH   = kHeightBase + HeightSumBound() * kHeightAmp;
+
+constexpr double kOverhangAmp  = 28.0;    // max vertical displacement of the surface
+constexpr double kCaveMinDepth = 3.0;     // tunnels start this far below the surface
+constexpr double kCaveMaxDepth = 600.0;   // below this everything is solid bedrock
+constexpr double kTunnelWidth  = 0.07;    // |noise| threshold of a tunnel
+constexpr double kCavernLevel  = 0.62;    // noise above this is a cavern
+
+constexpr double kIslandMinY   = 840.0;   // floating island layer
+constexpr double kIslandMaxY   = 1360.0;
+constexpr double kIslandCenter = 1100.0;
+constexpr double kIslandHalf   = 260.0;
+
+// LODs coarser than this drop the corresponding 3D feature.
+constexpr double kOverhangMaxVoxel = 16.0;
+constexpr double kCaveMaxVoxel     = 8.0;
+constexpr double kIslandMaxVoxel   = 64.0;
+
+enum Seeds : uint32_t {
+    kSeedHeight   = 0x1000u,
+    kSeedOverhang = 0x2000u,
+    kSeedTunnelA  = 0x3000u,
+    kSeedTunnelB  = 0x4000u,
+    kSeedCavern   = 0x5000u,
+    kSeedIsland   = 0x6000u,
+};
+
+// ---------------------------------------------------------------------------
+// Integer-lattice gradient noise (double precision, no float32 position loss)
+// ---------------------------------------------------------------------------
+inline uint64_t Mix64(uint64_t h) {
+    h ^= h >> 33; h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33; h *= 0xc4ceb9fe1a85ec53ULL;
+    h ^= h >> 33;
+    return h;
+}
+
+inline uint32_t Hash3(int64_t x, int64_t y, int64_t z, uint32_t seed) {
+    uint64_t h = Mix64(static_cast<uint64_t>(x) * 0x9E3779B97F4A7C15ULL + seed);
+    h = Mix64(h ^ (static_cast<uint64_t>(y) * 0xC2B2AE3D27D4EB4FULL));
+    h = Mix64(h ^ (static_cast<uint64_t>(z) * 0x165667B19E3779F9ULL));
+    return static_cast<uint32_t>(h >> 32);
+}
+
+inline double Fade(double t) { return t * t * t * (t * (t * 6.0 - 15.0) + 10.0); }
+inline double Lerp(double a, double b, double t) { return a + (b - a) * t; }
+inline double Clamp1(double v) { return v < -1.0 ? -1.0 : (v > 1.0 ? 1.0 : v); }
+
+const int8_t kGrad3[12][3] = {
+    {1, 1, 0}, {-1, 1, 0}, {1, -1, 0}, {-1, -1, 0},
+    {1, 0, 1}, {-1, 0, 1}, {1, 0, -1}, {-1, 0, -1},
+    {0, 1, 1}, {0, -1, 1}, {0, 1, -1}, {0, -1, -1}};
+
+// The 8 gradients at the corners of a lattice cell (index cx + 2 * cy + 4 * cz).  Hashing them
+// dominates the cost of the noise, so grid evaluators reuse a cell for every sample inside it.
+struct Cell3 {
+    const int8_t* g[8];
+};
+
+inline void LoadCell3(Cell3& c, int64_t ix, int64_t iy, int64_t iz, uint32_t seed) {
+    for (int k = 0; k < 8; ++k)
+        c.g[k] = kGrad3[Hash3(ix + (k & 1), iy + ((k >> 1) & 1), iz + (k >> 2), seed) % 12u];
+}
+
+// Output in [-1, 1]; (dx, dy, dz) is the position inside the cell.
+inline double EvalCell3(const Cell3& c, double dx, double dy, double dz) {
+    const double u = Fade(dx), v = Fade(dy), w = Fade(dz);
+    auto corner = [&](int cx, int cy, int cz) {
+        const int8_t* g = c.g[cx + 2 * cy + 4 * cz];
+        return g[0] * (dx - cx) + g[1] * (dy - cy) + g[2] * (dz - cz);
+    };
+    const double x00 = Lerp(corner(0, 0, 0), corner(1, 0, 0), u);
+    const double x10 = Lerp(corner(0, 1, 0), corner(1, 1, 0), u);
+    const double x01 = Lerp(corner(0, 0, 1), corner(1, 0, 1), u);
+    const double x11 = Lerp(corner(0, 1, 1), corner(1, 1, 1), u);
+    return Clamp1(Lerp(Lerp(x00, x10, v), Lerp(x01, x11, v), w));
+}
+
+// Noise on a regular grid of (n1)^3 nodes: node (i, j, k) is at (ox + i*spacing, oy + j*spacing,
+// oz + k*spacing), scaled by 1/(wx, wy, wz).  Every axis is split into runs of nodes that share a
+// lattice cell, so each cell's corner gradients are hashed exactly once.
+struct AxisRuns {
+    int64_t cell[33];     // lattice cell of each node
+    double frac[33];      // position inside that cell
+    int runStart[34];     // runs of equal cell: [runStart[r], runStart[r + 1])
+    int runs = 0;
+};
+
+inline void BuildAxisRuns(AxisRuns& a, double origin, double spacing, int n1, double wave) {
+    a.runs = 0;
+    for (int i = 0; i < n1; ++i) {
+        const double p = (origin + i * spacing) / wave;
+        const double f = std::floor(p);
+        a.cell[i] = static_cast<int64_t>(f);
+        a.frac[i] = p - f;
+        if (i == 0 || a.cell[i] != a.cell[i - 1]) a.runStart[a.runs++] = i;
+    }
+    a.runStart[a.runs] = n1;
+}
+
+void PerlinGrid3(double ox, double oy, double oz, double spacing, int n1,
+                 double wx, double wy, double wz, uint32_t seed, double* out) {
+    AxisRuns ax, ay, az;
+    BuildAxisRuns(ax, ox, spacing, n1, wx);
+    BuildAxisRuns(ay, oy, spacing, n1, wy);
+    BuildAxisRuns(az, oz, spacing, n1, wz);
+    Cell3 cell;
+    for (int rz = 0; rz < az.runs; ++rz) {
+        for (int ry = 0; ry < ay.runs; ++ry) {
+            for (int rx = 0; rx < ax.runs; ++rx) {
+                LoadCell3(cell, ax.cell[ax.runStart[rx]], ay.cell[ay.runStart[ry]], az.cell[az.runStart[rz]], seed);
+                for (int k = az.runStart[rz]; k < az.runStart[rz + 1]; ++k)
+                    for (int j = ay.runStart[ry]; j < ay.runStart[ry + 1]; ++j) {
+                        double* row = out + (static_cast<size_t>(k) * n1 + j) * n1;
+                        for (int i = ax.runStart[rx]; i < ax.runStart[rx + 1]; ++i)
+                            row[i] = EvalCell3(cell, ax.frac[i], ay.frac[j], az.frac[k]);
+                    }
+            }
+        }
+    }
+}
+
+const double kGrad2[8][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1},
+                             {0.70710678, 0.70710678}, {-0.70710678, 0.70710678},
+                             {0.70710678, -0.70710678}, {-0.70710678, -0.70710678}};
+
+struct Cell2 {
+    const double* g[4];   // index cx + 2 * cz
+};
+
+inline void LoadCell2(Cell2& c, int64_t ix, int64_t iz, uint32_t seed) {
+    for (int k = 0; k < 4; ++k)
+        c.g[k] = kGrad2[Hash3(ix + (k & 1), 0, iz + (k >> 1), seed) & 7u];
+}
+
+// Output in [-1, 1].  A unit-gradient 2D lattice noise peaks at sqrt(2)/2; it is stretched to [-1, 1].
+inline double EvalCell2(const Cell2& c, double dx, double dz) {
+    const double u = Fade(dx), w = Fade(dz);
+    auto corner = [&](int cx, int cz) {
+        const double* g = c.g[cx + 2 * cz];
+        return g[0] * (dx - cx) + g[1] * (dz - cz);
+    };
+    return Clamp1(1.41421356 * Lerp(Lerp(corner(0, 0), corner(1, 0), u),
+                                    Lerp(corner(0, 1), corner(1, 1), u), w));
+}
+
+// Output in [-1, 1].
+double Perlin2(double x, double z, uint32_t seed) {
+    const double fx = std::floor(x), fz = std::floor(z);
+    Cell2 cell;
+    LoadCell2(cell, static_cast<int64_t>(fx), static_cast<int64_t>(fz), seed);
+    return EvalCell2(cell, x - fx, z - fz);
+}
+
+// ---------------------------------------------------------------------------
+// Fields
+// ---------------------------------------------------------------------------
+double HeightAt(double x, double z, double voxel) {
+    double sum = 0.0;
+    // Large-scale octaves first (they are always wider than the voxels that need them).
+    {
+        double amp = 1.0, wave = kHeightWave;
+        for (int j = 1; j <= kLowOctaves; ++j) {
+            wave *= 2.0;
+            amp *= kLowDecay;
+            if (wave < 2.0 * voxel) continue;
+            sum += amp * Perlin2(x / wave, z / wave, kSeedHeight + 0x400u + static_cast<uint32_t>(j) * 977u);
+        }
+    }
+    double amp = 1.0, wave = kHeightWave;
+    for (int i = 0; i < kMaxOctaves; ++i) {
+        // An octave narrower than two voxels would only alias.
+        if (wave < 2.0 * voxel) break;
+        sum += amp * Perlin2(x / wave, z / wave, kSeedHeight + static_cast<uint32_t>(i) * 977u);
+        wave *= 0.5;
+        amp *= 0.5;
+    }
+    return kHeightBase + kHeightAmp * sum;
+}
+
+// Heights of one row of voxel-centre columns (x = ox + (i + 0.5) * voxel, i < count) at depth z.
+// Same octaves in the same order as HeightAt (so the sums are identical), but octave-major so
+// that every octave hashes its lattice cell only when the row enters a new one.
+void HeightRow(double ox, double z, uint32_t count, double voxel, float* out) {
+    static thread_local std::vector<double> acc;
+    acc.assign(count, 0.0);
+
+    auto addOctave = [&](double amp, double wave, uint32_t seed) {
+        const double zq = z / wave;
+        const double fz = std::floor(zq);
+        const int64_t iz = static_cast<int64_t>(fz);
+        const double dz = zq - fz;
+        Cell2 cell;
+        int64_t cix = 0;
+        bool have = false;
+        for (uint32_t i = 0; i < count; ++i) {
+            const double xq = (ox + (i + 0.5) * voxel) / wave;
+            const double fx = std::floor(xq);
+            const int64_t ix = static_cast<int64_t>(fx);
+            if (!have || ix != cix) {
+                LoadCell2(cell, ix, iz, seed);
+                cix = ix;
+                have = true;
+            }
+            acc[i] += amp * EvalCell2(cell, xq - fx, dz);
+        }
+    };
+
+    {
+        double amp = 1.0, wave = kHeightWave;
+        for (int j = 1; j <= kLowOctaves; ++j) {
+            wave *= 2.0;
+            amp *= kLowDecay;
+            if (wave < 2.0 * voxel) continue;
+            addOctave(amp, wave, kSeedHeight + 0x400u + static_cast<uint32_t>(j) * 977u);
+        }
+    }
+    double amp = 1.0, wave = kHeightWave;
+    for (int i = 0; i < kMaxOctaves; ++i) {
+        if (wave < 2.0 * voxel) break;
+        addOctave(amp, wave, kSeedHeight + static_cast<uint32_t>(i) * 977u);
+        wave *= 0.5;
+        amp *= 0.5;
+    }
+    for (uint32_t i = 0; i < count; ++i)
+        out[i] = static_cast<float>(kHeightBase + kHeightAmp * acc[i]);
+}
+
+// > 0 inside a floating island.
+inline double IslandDensity(double field, double y) {
+    const double t = (y - kIslandCenter) / kIslandHalf;
+    const double fall = t < 0.0 ? 1.4 * std::pow(-t, 1.2) : 2.6 * t * t;
+    return field - 0.15 - fall;
+}
+
+// Smallest "fall" term of IslandDensity over y in [yLo, yHi] (an upper bound on how solid an island can be).
+inline double MinIslandFall(double yLo, double yHi) {
+    auto fall = [](double y) {
+        const double t = (y - kIslandCenter) / kIslandHalf;
+        return t < 0.0 ? 1.4 * std::pow(-t, 1.2) : 2.6 * t * t;
+    };
+    if (yLo <= kIslandCenter && yHi >= kIslandCenter) return 0.0;
+    return std::min(fall(yLo), fall(yHi));
+}
+
+// ---------------------------------------------------------------------------
+// Voxel layout inside a brick: tiled Morton, identical to GetSampleIndex in
+// VolumeRaytracer.cuh (the GPU reads bricks with that function).
+// ---------------------------------------------------------------------------
+inline uint32_t Part1By2(uint32_t x) {
+    x &= 0x7;
+    x = (x | (x << 8)) & 0x00000F00Fu;
+    x = (x | (x << 4)) & 0x000C30C3u;
+    x = (x | (x << 2)) & 0x00249249u;
+    return x;
+}
+
+// Per-axis parts of the brick voxel index: index(x, y, z) = x[x] | y[y] | z[z].  The tile index
+// (x>>3) + (y>>3)*tiles + (z>>3)*tiles^2 puts every axis in its own bit field (tiles is a power
+// of two), so adding and OR-ing give the same result.
+struct MortonTables {
+    uint32_t x[32], y[32], z[32];
+};
+
+MortonTables MakeMortonTables(uint32_t dim) {
+    MortonTables t{};
+    const uint32_t tiles = dim >> 3;
+    for (uint32_t i = 0; i < dim; ++i) {
+        const uint32_t spread = Part1By2(i & 7u);
+        t.x[i] = (i >> 3) * 512u + spread;
+        t.y[i] = (i >> 3) * tiles * 512u + (spread << 1);
+        t.z[i] = (i >> 3) * tiles * tiles * 512u + (spread << 2);
+    }
+    return t;
+}
+
+// Trilinear lattice of one noise field covering a brick.
+struct Lattice {
+    int n = 0;                    // cells per axis
+    std::vector<float> v;         // (n+1)^3 samples
+    float lo = 0.f, hi = 0.f;     // range of the samples; every interpolated value lies inside it
+
+    void Set(int cells, const double* values) {
+        n = cells;
+        const size_t count = static_cast<size_t>(n + 1) * (n + 1) * (n + 1);
+        v.resize(count);
+        lo = hi = static_cast<float>(values[0]);
+        for (size_t i = 0; i < count; ++i) {
+            v[i] = static_cast<float>(values[i]);
+            lo = std::min(lo, v[i]);
+            hi = std::max(hi, v[i]);
+        }
+    }
+    // The interpolated value for every voxel of one row (fixed y and z, all x): interpolate in y and z
+    // once per lattice cell, then only linearly along x.
+    void Row(int cy, int cz, float fy, float fz, int stride, const float* fracX, float* out) const {
+        const int n1 = n + 1;
+        const size_t sy = n1, sz = static_cast<size_t>(n1) * n1;
+        for (int cx = 0; cx < n; ++cx) {
+            const float* p = v.data() + (static_cast<size_t>(cz) * n1 + cy) * n1 + cx;
+            const float a0 = p[0] + (p[sy] - p[0]) * fy;
+            const float b0 = p[sz] + (p[sz + sy] - p[sz]) * fy;
+            const float p0 = a0 + (b0 - a0) * fz;
+            const float a1 = p[1] + (p[sy + 1] - p[1]) * fy;
+            const float b1 = p[sz + 1] + (p[sz + sy + 1] - p[sz + 1]) * fy;
+            const float p1 = a1 + (b1 - a1) * fz;
+            const float d = p1 - p0;
+            for (int k = 0; k < stride; ++k) {
+                const int vx = cx * stride + k;
+                out[vx] = p0 + d * fracX[vx];
+            }
+        }
+    }
+};
+
+// The 3D fields, sampled on a brick's node lattice.  Each fills `lat` with exactly the values the
+// per-point field functions would produce (see PerlinGrid3).
+struct FieldScratch {
+    std::vector<double> a, b;
+};
+
+void FillTwoOctaveLattice(Lattice& lat, FieldScratch& s, double ox, double oy, double oz, double spacing, int cells,
+                          double wa, double ha, uint32_t seedA, double ka,
+                          double wb, double hb, uint32_t seedB, double kb) {
+    const int n1 = cells + 1;
+    const size_t count = static_cast<size_t>(n1) * n1 * n1;
+    s.a.resize(count);
+    s.b.resize(count);
+    PerlinGrid3(ox, oy, oz, spacing, n1, wa, ha, wa, seedA, s.a.data());
+    PerlinGrid3(ox, oy, oz, spacing, n1, wb, hb, wb, seedB, s.b.data());
+    for (size_t i = 0; i < count; ++i) s.a[i] = Clamp1(ka * s.a[i] + kb * s.b[i]);
+    lat.Set(cells, s.a.data());
+}
+
+void FillOneOctaveLattice(Lattice& lat, FieldScratch& s, double ox, double oy, double oz, double spacing, int cells,
+                          double wx, double wy, uint32_t seed) {
+    const int n1 = cells + 1;
+    s.a.resize(static_cast<size_t>(n1) * n1 * n1);
+    PerlinGrid3(ox, oy, oz, spacing, n1, wx, wy, wx, seed, s.a.data());
+    lat.Set(cells, s.a.data());
+}
+
+struct LodParams {
+    int      lod;
+    double   voxel;         // world units per voxel
+    uint32_t bd;            // brick dim in voxels
+    uint32_t res;           // voxels per SC axis
+    int      stride;        // lattice stride in voxels
+    double   overhang;      // effective surface displacement amplitude
+    double   caveDepth;     // 0 when caves are disabled
+    bool     islands;       // floating islands present at this voxel size
+};
+
+LodParams MakeLodParams(int lod, int cascade) {
+    LodParams p{};
+    p.lod = lod;
+    p.voxel = static_cast<double>(1ull << lod) * static_cast<double>(1ull << cascade);
+    p.bd = BrickDimAtLod(lod);
+    p.res = SC_VOXEL_DIM >> lod;
+    p.stride = p.bd >= 16 ? 4 : (p.bd >= 8 ? 2 : 1);
+    p.overhang = p.voxel <= kOverhangMaxVoxel ? kOverhangAmp : 0.0;
+    p.caveDepth = p.voxel <= kCaveMaxVoxel ? kCaveMaxDepth : 0.0;
+    p.islands = false; // p.voxel <= kIslandMaxVoxel;
+    return p;
+}
+
+} // namespace
+
+double SurfaceHeight(double x, double z, double voxel) {
+    return HeightAt(x, z, voxel);
+}
+
+double ContentMaxY(int cascade) {
+    cascade = std::max(0, std::min(cascade, MAX_CASCADE_SHIFT));
+    const double voxelMax = static_cast<double>(1ull << MAX_LOD) * static_cast<double>(1ull << cascade);
+    const double cell = static_cast<double>(BRICK_DIM) * static_cast<double>(1ull << cascade);
+    // A solid voxel's centre is below the surface (or island), its top is at most half a voxel higher.
+    return std::max(kGlobalMaxH + kOverhangAmp, kIslandMaxY) + 0.5 * voxelMax + cell;
+}
+
+void BuildSuperChunk(int64_t sx, int64_t sy, int64_t sz, int cascade, int lod, SuperChunkData& out,
+                     const std::function<bool()>& cancelled, bool shortcuts) {
+    lod = std::max(0, std::min(lod, MAX_LOD));
+    cascade = std::max(0, std::min(cascade, MAX_CASCADE_SHIFT));
+    const LodParams P = MakeLodParams(lod, cascade);
+
+    out.words.clear();
+    out.data_bricks = 0;
+    out.solid_bricks = 0;
+    out.canceled = false;
+    std::fill(out.cell, out.cell + BRICKS_PER_SC, CELL_EMPTY);
+
+    // World size of a super-chunk / brick cell at this cascade.
+    const int64_t scSize64 = static_cast<int64_t>(SC_VOXEL_DIM) << cascade;
+    const double brickSize = static_cast<double>(static_cast<int64_t>(BRICK_DIM) << cascade);
+    const double ox = static_cast<double>(sx * scSize64);
+    const double oy = static_cast<double>(sy * scSize64);
+    const double oz = static_cast<double>(sz * scSize64);
+    const double scTop = oy + static_cast<double>(scSize64);
+
+    auto overlapsIslands = [&P](double yLo, double yHi) {
+        return P.islands && yHi >= kIslandMinY && yLo <= kIslandMaxY;
+    };
+
+    // Whole-chunk shortcuts from the global height bounds: skips the height map.
+    if (shortcuts) {
+        if (oy > kGlobalMaxH + P.overhang && !overlapsIslands(oy, scTop)) return;  // all empty
+        if (scTop < kGlobalMinH - P.overhang - P.caveDepth) {                       // all solid
+            std::fill(out.cell, out.cell + BRICKS_PER_SC, CELL_SOLID);
+            out.solid_bricks = BRICKS_PER_SC;
+            return;
+        }
+    }
+
+    // Height map at voxel-centre columns of this chunk.
+    static thread_local std::vector<float> heights;
+    heights.resize(static_cast<size_t>(P.res) * P.res);
+    for (uint32_t j = 0; j < P.res; ++j) {
+        if (cancelled && (j & 15u) == 0 && cancelled()) { out.canceled = true; return; }
+        HeightRow(ox, oz + (j + 0.5) * P.voxel, P.res, P.voxel, heights.data() + static_cast<size_t>(j) * P.res);
+    }
+
+    const uint32_t bd = P.bd;
+    const uint32_t brickWords = BrickDataWords(lod);
+    const int cells = static_cast<int>(bd) / P.stride;
+    const double spacing = P.stride * P.voxel;
+
+    // Per-axis lattice cell + fraction of every voxel centre.
+    std::vector<int>   latCell(bd);
+    std::vector<float> latFrac(bd);
+    for (uint32_t i = 0; i < bd; ++i) {
+        latCell[i] = static_cast<int>(i) / P.stride;
+        latFrac[i] = (static_cast<float>(static_cast<int>(i) % P.stride) + 0.5f) / static_cast<float>(P.stride);
+    }
+
+    static thread_local std::vector<uint32_t> brick;
+    static thread_local FieldScratch scratch;
+    const MortonTables morton = MakeMortonTables(bd);
+    Lattice latOverhang, latTunnelA, latTunnelB, latCavern, latIsland;
+
+    for (uint32_t lbz = 0; lbz < SC_BRICK_DIM; ++lbz) {
+        if (cancelled && cancelled()) { out.canceled = true; return; }
+        for (uint32_t lbx = 0; lbx < SC_BRICK_DIM; ++lbx) {
+            // Column footprint of this brick.
+            double hMin = 1e30, hMax = -1e30;
+            for (uint32_t dz = 0; dz < bd; ++dz) {
+                const float* row = heights.data() + static_cast<size_t>(lbz * bd + dz) * P.res + lbx * bd;
+                for (uint32_t dx = 0; dx < bd; ++dx) {
+                    hMin = std::min(hMin, static_cast<double>(row[dx]));
+                    hMax = std::max(hMax, static_cast<double>(row[dx]));
+                }
+            }
+
+            for (uint32_t lby = 0; lby < SC_BRICK_DIM; ++lby) {
+                const uint32_t li = lbx + lby * SC_BRICK_DIM + lbz * SC_BRICK_DIM * SC_BRICK_DIM;
+                const double by0 = oy + static_cast<double>(lby) * brickSize;      // brick world y
+                const double yBot = by0 + 0.5 * P.voxel;                            // lowest voxel centre
+                const double yTop = by0 + (bd - 0.5) * P.voxel;                     // highest voxel centre
+                const double bx0 = ox + static_cast<double>(lbx) * brickSize;
+                const double bz0 = oz + static_cast<double>(lbz) * brickSize;
+
+                const bool islands = overlapsIslands(yBot, yTop);
+                // Which depth range (H - y) can this brick see?
+                const double depthLo = hMin - yTop, depthHi = hMax - yBot;
+                const bool mayCave = P.caveDepth > 0.0 && depthLo < P.caveDepth && depthHi > kCaveMinDepth;
+                const bool band = P.overhang > 0.0 && depthHi > -P.overhang && depthLo < P.overhang;
+
+                if (shortcuts) {
+                    if (yBot > hMax + P.overhang && !islands) continue;                    // empty
+                    if (yTop < hMin - P.overhang && !mayCave) {                            // solid
+                        out.cell[li] = CELL_SOLID;
+                        ++out.solid_bricks;
+                        continue;
+                    }
+                }
+
+                // ---- Per-voxel evaluation ----
+                const bool needOverhang = P.overhang > 0.0;
+                const bool needCave = P.caveDepth > 0.0;
+                const bool useOverhang = needOverhang && (band || !shortcuts);
+                bool useCave = needCave && (mayCave || !shortcuts);
+                bool useIsland = P.islands && (islands || !shortcuts);
+
+                if (useOverhang)
+                    FillTwoOctaveLattice(latOverhang, scratch, bx0, by0, bz0, spacing, cells,
+                                         56.0, 56.0, kSeedOverhang, 0.75, 22.0, 22.0, kSeedOverhang + 1u, 0.35);
+                if (useCave) {
+                    FillOneOctaveLattice(latTunnelA, scratch, bx0, by0, bz0, spacing, cells, 150.0, 110.0, kSeedTunnelA);
+                    FillOneOctaveLattice(latTunnelB, scratch, bx0, by0, bz0, spacing, cells, 150.0, 110.0, kSeedTunnelB);
+                    FillOneOctaveLattice(latCavern, scratch, bx0, by0, bz0, spacing, cells, 260.0, 160.0, kSeedCavern);
+                    if (shortcuts) {
+                        // Interpolated values stay inside the node range: when no value can reach a tunnel
+                        // (both fields near zero) or a cavern, no voxel of this brick is carved.
+                        constexpr float kEps = 1e-4f;
+                        const float w = static_cast<float>(kTunnelWidth);
+                        const bool tunnelA = latTunnelA.hi > -w - kEps && latTunnelA.lo < w + kEps;
+                        const bool tunnelB = latTunnelB.hi > -w - kEps && latTunnelB.lo < w + kEps;
+                        const bool cavern = latCavern.hi > static_cast<float>(kCavernLevel) - kEps;
+                        if (!((tunnelA && tunnelB) || cavern)) useCave = false;
+                    }
+                }
+                if (useIsland) {
+                    FillTwoOctaveLattice(latIsland, scratch, bx0, by0, bz0, spacing, cells,
+                                         240.0, 90.0, kSeedIsland, 0.8, 80.0, 40.0, kSeedIsland + 1u, 0.3);
+                    // Island density = field - 0.15 - fall(y): when even the best case is not solid, skip it.
+                    if (shortcuts && static_cast<double>(latIsland.hi) - 0.15 - MinIslandFall(yBot, yTop) < -1e-4)
+                        useIsland = false;
+                }
+
+                brick.assign(brickWords, 0u);
+                uint32_t count = 0;
+                uint32_t maskX = 0, maskY = 0, maskZ = 0;   // which voxel coordinates hold a solid voxel
+
+                float rowS3[32], rowA[32], rowB[32], rowC[32], rowI[32];
+                for (uint32_t vz = 0; vz < bd; ++vz) {
+                    const float* hrow = heights.data() + static_cast<size_t>(lbz * bd + vz) * P.res + lbx * bd;
+                    float hmin = hrow[0], hmax = hrow[0];
+                    for (uint32_t vx = 1; vx < bd; ++vx) {
+                        hmin = std::min(hmin, hrow[vx]);
+                        hmax = std::max(hmax, hrow[vx]);
+                    }
+                    const int cz = latCell[vz];
+                    const float fz = latFrac[vz];
+                    for (uint32_t vy = 0; vy < bd; ++vy) {
+                        const double yc = by0 + (vy + 0.5) * P.voxel;
+                        const int cy = latCell[vy];
+                        const float fy = latFrac[vy];
+                        const uint32_t yzBits = morton.y[vy] | morton.z[vz];
+
+                        // Which 3D fields can matter for this row?  Only those rows get interpolated.
+                        const double dMin = hmin - yc, dMax = hmax - yc;
+                        const bool rowOverhang = useOverhang && dMax > -P.overhang && dMin < P.overhang;
+                        const bool rowCave = useCave && dMax > kCaveMinDepth && dMin < P.caveDepth;
+                        const bool rowIsland = useIsland && yc >= kIslandMinY && yc <= kIslandMaxY;
+                        if (rowOverhang) latOverhang.Row(cy, cz, fy, fz, P.stride, latFrac.data(), rowS3);
+                        if (rowCave) {
+                            latTunnelA.Row(cy, cz, fy, fz, P.stride, latFrac.data(), rowA);
+                            latTunnelB.Row(cy, cz, fy, fz, P.stride, latFrac.data(), rowB);
+                            latCavern.Row(cy, cz, fy, fz, P.stride, latFrac.data(), rowC);
+                        }
+                        if (rowIsland) latIsland.Row(cy, cz, fy, fz, P.stride, latFrac.data(), rowI);
+
+                        for (uint32_t vx = 0; vx < bd; ++vx) {
+                            const double h = hrow[vx];
+                            const double depth = h - yc;
+
+                            bool solid;
+                            if (P.overhang > 0.0 && depth > -P.overhang && depth < P.overhang) {
+                                const double s3 = rowOverhang ? rowS3[vx] : 0.0;
+                                solid = depth > -P.overhang * s3;
+                            } else {
+                                solid = depth > 0.0;
+                            }
+
+                            if (solid && rowCave && depth > kCaveMinDepth && depth < P.caveDepth) {
+                                if ((std::fabs(rowA[vx]) < kTunnelWidth && std::fabs(rowB[vx]) < kTunnelWidth) ||
+                                    rowC[vx] > kCavernLevel)
+                                    solid = false;
+                            }
+
+                            if (!solid && rowIsland)
+                                solid = IslandDensity(rowI[vx], yc) > 0.0;
+                            if (solid) {
+                                const uint32_t bit = morton.x[vx] | yzBits;
+                                brick[bit >> 5] |= 1u << (bit & 31u);
+                                ++count;
+                                maskX |= 1u << vx;
+                                maskY |= 1u << vy;
+                                maskZ |= 1u << vz;
+                            }
+                        }
+                    }
+                }
+
+                if (count == 0) continue;
+                if (count == bd * bd * bd) {
+                    out.cell[li] = CELL_SOLID;
+                    ++out.solid_bricks;
+                    continue;
+                }
+                out.cell[li] = static_cast<uint32_t>(out.words.size());
+                out.words.push_back(PackBrickBounds(
+                    std::countr_zero(maskX), std::countr_zero(maskY), std::countr_zero(maskZ),
+                    31u - std::countl_zero(maskX), 31u - std::countl_zero(maskY), 31u - std::countl_zero(maskZ)));
+                out.words.insert(out.words.end(), brick.begin(), brick.end());
+                ++out.data_bricks;
+            }
+        }
+    }
+}
+
+} // namespace Terrain
+} // namespace GPUDDA

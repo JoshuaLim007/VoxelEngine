@@ -13,9 +13,6 @@
 namespace GPUDDA
 {
 
-DEVICE_VARIABLE(int3, brickVoxelIndexOffset)
-
-
 __device__ __host__ BitRef::operator bool() const
 {
     return (*byte >> index) & 1;
@@ -124,6 +121,16 @@ __global__ void dispatch(const float3 *__restrict__ origins, const float3 *__res
         results_steps[idx] = steps;
         results_normal[idx] = normal;
     }
+}
+
+// Inverse of Part1By2: collects every third bit (de-interleaves a Morton code coordinate).
+__device__ inline uint32_t Compact1By2Device(uint32_t x)
+{
+    x &= 0x00249249u;
+    x = (x ^ (x >> 2)) & 0x000C30C3u;
+    x = (x ^ (x >> 4)) & 0x0000F00Fu;
+    x = (x ^ (x >> 8)) & 0x000000FFu;
+    return x;
 }
 
 __device__ bool aabb_contains(const float3 &pos, const float3 &min, const float3 &max)
@@ -702,93 +709,37 @@ void VoxelRaytracer3D::UploadVoxelBufferDataBounds(Bounds3Df *bounds, size_t cou
     cudaMemcpy(gpu_VoxelBufferDataBounds, bounds, memSize, cudaMemcpyHostToDevice);
 }
 
-void VoxelRaytracer3D::UploadBrickPool(const std::vector<uint32_t>& pool_data,
-                                        const std::vector<uint32_t>& indices,
-                                        uint32_t brick_words, uint32_t brick_dim)
-{
-    // Free previous
-    if (gpu_BrickPoolData != nullptr) { cudaFree(gpu_BrickPoolData); gpu_BrickPoolData = nullptr; }
-    if (gpu_BrickIndices  != nullptr) { cudaFree(gpu_BrickIndices);  gpu_BrickIndices  = nullptr; }
-
-    size_t dataBytes    = pool_data.size() * sizeof(uint32_t);
-    size_t indicesBytes = indices.size()   * sizeof(uint32_t);
-
-    cudaMalloc((void**)&gpu_BrickPoolData, dataBytes);
-    cudaMalloc((void**)&gpu_BrickIndices,  indicesBytes);
-    cudaMemcpy(gpu_BrickPoolData, pool_data.data(), dataBytes,    cudaMemcpyHostToDevice);
-    cudaMemcpy(gpu_BrickIndices,  indices.data(),   indicesBytes, cudaMemcpyHostToDevice);
-
-    gpu_BrickPool.data        = gpu_BrickPoolData;
-    gpu_BrickPool.indices     = gpu_BrickIndices;
-    gpu_BrickPool.brick_words = brick_words;
-    gpu_BrickPool.brick_dim   = brick_dim;
-}
-
-void VoxelRaytracer3D::UploadDistanceField(const uint8_t* df, size_t count)
-{
-    if (gpu_DistField != nullptr) { cudaFree(gpu_DistField); gpu_DistField = nullptr; }
-    cudaMalloc((void**)&gpu_DistField, count * sizeof(uint8_t));
-    cudaMemcpy(gpu_DistField, df, count * sizeof(uint8_t), cudaMemcpyHostToDevice);
-}
-
 // ---------------------------------------------------------------------------
-// BindStreamingResources
-// Hands external streaming GPU pointers to the raytracer.  The manager owns
-// all GPU voxel memory; VoxelRaytracer3D will not free those pointers.
+// RaytraceCascade: two-level DDA with brick-pool lookup + distance-field skipping
+// through ONE cascade.  origin / out_pos are in that cascade's grid units
+// (1 cell = factor units).  ignoreInsideHit is set when the ray was handed over
+// from a finer cascade: a coarse voxel that already contains the hand-over point
+// must not report a zero-normal ("started inside") hit.
+//
+// tLimit bounds the walk (in cells along the ray from `origin`); entryNormal is the face the
+// ray entered through when `origin` is not the ray's start (fallback segments).
+// With kFallback, a super-chunk that has no data yet (SC_NOT_RESIDENT) is not treated as air:
+// the ray's segment inside it is traced through the next coarser cascade that has data there
+// (see FallbackTrace); out_cascade then reports which cascade the hit came from.
 // ---------------------------------------------------------------------------
-void VoxelRaytracer3D::BindStreamingResources(
-    uint32_t* d_pool_data, uint32_t* d_indices, BrickBounds* d_brick_bounds,
-    uint32_t  brick_words, uint32_t  brick_dim,
-    uint8_t*  d_dist_field,
-    uint32_t* d_lowres_bits,
-    uint16_t  lr_w, uint16_t lr_h, uint16_t lr_d)
-{
-    uses_external_streaming_ = true;
+template <bool kFallback>
+__device__ bool RaytraceCascadeImpl(int maxSteps, float3 origin, float3 ray,
+    const CascadeView& view, const uint32_t* pool, int3 dims, int factor, bool ignoreInsideHit,
+    float tLimit, float3 entryNormal, const CascadeTable* table, int cascadeIndex,
+    int& out_steps, float3& out_normal, float3& out_pos, int* out_lod, int* out_cascade);
 
-    // Free any previously self-owned voxel data (first call: none allocated)
-    if (gpu_BrickPoolData) { cudaFree(gpu_BrickPoolData); gpu_BrickPoolData = nullptr; }
-    if (gpu_BrickIndices)  { cudaFree(gpu_BrickIndices);  gpu_BrickIndices  = nullptr; }
-    // gpu_DistField: guarded in Free() with uses_external_streaming_ flag
+// Traces the part of a ray that lies inside a super-chunk of cascade `from` that has no data yet
+// (world, camera relative: starts at `a`, `length` long) through the next coarser cascade that
+// has data at that place.
+__device__ __noinline__ bool FallbackTrace(int maxSteps, const CascadeTable& table, int from,
+    float3 a, float3 ray, float length, float3 entryNormal,
+    int& out_steps, float3& out_normal, float3& out_pos, int* out_lod, int& out_cascade);
 
-    if (gpu_VoxelBufferGridData) { cudaFree(gpu_VoxelBufferGridData); gpu_VoxelBufferGridData = nullptr; }
-    if (gpu_VoxelBuffer)         { cudaFree(gpu_VoxelBuffer);         gpu_VoxelBuffer         = nullptr; }
-
-    // --- Bind BrickPool (external; BrickPoolData/Indices tracked as null → Free() skips) ---
-    gpu_BrickPool.data        = d_pool_data;
-    gpu_BrickPool.indices     = d_indices;
-    gpu_BrickPool.bounds      = d_brick_bounds;
-    gpu_BrickPool.brick_words = brick_words;
-    gpu_BrickPool.brick_dim   = brick_dim;
-    gpu_DistField             = d_dist_field;
-
-    // --- Build a device-side VoxelBuffer3D pointing to the external lowres bits ---
-    // gpu_VoxelBufferGridData stays null so Free() never tries to free d_lowres_bits.
-    VoxelBuffer3D temp;
-    const size_t lr_total = static_cast<size_t>(lr_w) * lr_h * lr_d;
-    temp.grid           = BitArray(d_lowres_bits, lr_total, /*non_owning=*/false);
-    temp.dimensions[0]  = lr_w;
-    temp.dimensions[1]  = lr_h;
-    temp.dimensions[2]  = lr_d;
-
-    cudaMalloc(reinterpret_cast<void**>(&gpu_VoxelBuffer), sizeof(VoxelBuffer3D));
-    cudaMemcpy(gpu_VoxelBuffer, &temp, sizeof(VoxelBuffer3D), cudaMemcpyHostToDevice);
-    // gpu_VoxelBufferGridData = nullptr → Free() will free gpu_VoxelBuffer struct but
-    // NOT d_lowres_bits (because the struct's grid.data is an external pointer and
-    // we never store it separately).
-
-    factor     = static_cast<int>(brick_dim);
-    dimensions = make_float3(
-        static_cast<float>(lr_w),
-        static_cast<float>(lr_h),
-        static_cast<float>(lr_d));
-}
-
-// ---------------------------------------------------------------------------
-// RaytraceFast: two-level DDA with brick-pool lookup + distance-field skipping
-// ---------------------------------------------------------------------------
-__device__ bool RaytraceFast(int maxSteps, float3 origin, float3 ray,
-    VoxelBuffer3D chunks, BrickPool bricks, const uint8_t* distField,
-    int factor, int& out_steps, float3& out_normal, float3& out_pos)
+template <bool kFallback>
+__device__ bool RaytraceCascadeImpl(int maxSteps, float3 origin, float3 ray,
+    const CascadeView& view, const uint32_t* pool, int3 dims, int factor, bool ignoreInsideHit,
+    float tLimit, float3 entryNormal, const CascadeTable* table, int cascadeIndex,
+    int& out_steps, float3& out_normal, float3& out_pos, int* out_lod, int* out_cascade)
 {
     float3 start = origin;
     const float invFactor = 1.0f / (float)factor;
@@ -796,12 +747,12 @@ __device__ bool RaytraceFast(int maxSteps, float3 origin, float3 ray,
     start.y *= invFactor;
     start.z *= invFactor;
 
-    const int lW = chunks.dimensions[0];
-    const int lH = chunks.dimensions[1];
-    const int lD = chunks.dimensions[2];
+    const int lW = dims.x;
+    const int lH = dims.y;
+    const int lD = dims.z;
 
     // ---- Clip start to the low-res grid AABB ----
-    float3 start_normal = make_float3(0.0f, 0.0f, 0.0f);
+    float3 start_normal = entryNormal;
     if (!(start.x >= 0 && start.y >= 0 && start.z >= 0 &&
           start.x < lW && start.y < lH && start.z < lD))
     {
@@ -850,11 +801,13 @@ __device__ bool RaytraceFast(int maxSteps, float3 origin, float3 ray,
     float3 hitPos    = make_float3(0.0f, 0.0f, 0.0f);
     bool   hit       = false;
     int    total     = 0;
+    // True while the ray is still inside the solid region it was handed over in (see ignoreInsideHit).
+    bool   insideRun = false;
 
-    const uint32_t* gridRaw = chunks.grid.Raw();
-    const int   bd     = (int)bricks.brick_dim;
-    const float fbd    = (float)bd;
-    const float inv_bd = 1.0f / fbd;
+    const uint32_t* gridRaw = view.occupancy;
+    const uint8_t*  distField = view.dist;
+    const int   baseBrickDim = factor;
+    int   hitLod = 0;
 
     // Helper lambda (expressed as a macro to avoid CUDA lambda pitfalls):
     // Advances outer DDA one step, updating cx/cy/cz, tmx/tmy/tmz, hitNormal.
@@ -881,11 +834,11 @@ __device__ bool RaytraceFast(int maxSteps, float3 origin, float3 ray,
             (unsigned)cz >= (unsigned)lD)
             break;
 
-        // Voxel offset is a multiple of the brick size. Divide in integer space so a
-        // large offset cannot round to the wrong brick in float32.
-        int tcx = cx + brickVoxelIndexOffset.x / factor;
-        int tcy = cy + brickVoxelIndexOffset.y / factor;
-        int tcz = cz + brickVoxelIndexOffset.z / factor;
+        // Virtual cell -> physical slot of the toroidal grid.  The offset is already
+        // reduced modulo the grid size on the host.
+        int tcx = cx + view.cell_offset.x;
+        int tcy = cy + view.cell_offset.y;
+        int tcz = cz + view.cell_offset.z;
         tcx = wrap(tcx, lW);
         tcy = wrap(tcy, lH);
         tcz = wrap(tcz, lD);
@@ -893,18 +846,100 @@ __device__ bool RaytraceFast(int maxSteps, float3 origin, float3 ray,
         const uint32_t chunkIdx = GetSampleIndex(tcx, tcy, tcz, lW, lH);
         const bool occupied = ((gridRaw[chunkIdx >> 5] >> (chunkIdx & 31)) & 1u) != 0;
 
+        // Bounded walk (fallback segment): stop at the first cell entered after the limit.
+        if (tLimit < FLT_INF)
+        {
+            const float tCell = fmaxf(AxisEntryTime(tmx, tdx, dx),
+                                fmaxf(AxisEntryTime(tmy, tdy, dy), AxisEntryTime(tmz, tdz, dz)));
+            if (tCell > tLimit) break;
+        }
+
         if (!occupied)
         {
-            // ---- Distance-field empty-space skip ----
-            // distField[i] = Chebyshev distance (in low-res cells) to nearest
-            // occupied cell. Value d means cells [0..d-1] from current are empty.
-            // We skip d-1 EXTRA cells by actually stepping the DDA d-1 more times
-            // (so no cell-coordinate desync). The standard step at the bottom
-            // advances 1 more cell, for a total of d cells skipped.
-            const int d = distField ? (int)distField[chunkIdx] : 1;
-            for (int k = 1; k < d && total < maxSteps; ++k)
+            insideRun = false;
+            const uint32_t scd = view.sc_dist[chunkIdx >> 9];
+            if (kFallback && (scd & SC_NOT_RESIDENT))
             {
-                DDA_OUTER_STEP();
+                // This super-chunk has no data yet.  Trace the part of the ray inside it through
+                // the coarser cascades, then continue after it.
+                const int lox = cx & ~7, loy = cy & ~7, loz = cz & ~7;
+                float tB = FLT_INF;
+                if (dx > 0.0f) tB = fminf(tB, ((float)(lox + 8) - ox) / dx);
+                else if (dx < 0.0f) tB = fminf(tB, ((float)lox - ox) / dx);
+                if (dy > 0.0f) tB = fminf(tB, ((float)(loy + 8) - oy) / dy);
+                else if (dy < 0.0f) tB = fminf(tB, ((float)loy - oy) / dy);
+                if (dz > 0.0f) tB = fminf(tB, ((float)(loz + 8) - oz) / dz);
+                else if (dz < 0.0f) tB = fminf(tB, ((float)loz - oz) / dz);
+                const float tA = fmaxf(0.0f, fmaxf(AxisEntryTime(tmx, tdx, dx),
+                                        fmaxf(AxisEntryTime(tmy, tdy, dy), AxisEntryTime(tmz, tdz, dz))));
+                const float tEnd = fminf(tB, tLimit);
+                if (tEnd > tA)
+                {
+                    const float cellWorld = (float)factor * view.scale;
+                    const float3 a = make_float3(
+                        ((ox + tA * dx) * (float)factor - view.origin.x) * view.scale,
+                        ((oy + tA * dy) * (float)factor - view.origin.y) * view.scale,
+                        ((oz + tA * dz) * (float)factor - view.origin.z) * view.scale);
+                    int fsteps = 0, fcascade = cascadeIndex, flod = 0;
+                    float3 fnormal = make_float3(0.0f, 0.0f, 0.0f), fpos = fnormal;
+                    const bool fhit = FallbackTrace(maxSteps, *table, cascadeIndex, a, ray, (tEnd - tA) * cellWorld,
+                                                    hitNormal, fsteps, fnormal, fpos, &flod, fcascade);
+                    total += fsteps;
+                    if (fhit)
+                    {
+                        hitNormal = fnormal;
+                        hitPos = fpos;
+                        hitLod = flod;
+                        if (out_cascade) *out_cascade = fcascade;
+                        hit = true;
+                        goto done;
+                    }
+                }
+                // Walk the DDA out of the super-chunk.
+                while (true)
+                {
+                    DDA_OUTER_STEP();
+                    if ((unsigned)cx >= (unsigned)lW ||
+                        (unsigned)cy >= (unsigned)lH ||
+                        (unsigned)cz >= (unsigned)lD)
+                        goto done;
+                    if ((cx & ~7) != lox || (cy & ~7) != loy || (cz & ~7) != loz) break;
+                }
+                continue;
+            }
+            // ---- Empty-space skip ----
+            // Two conservative lower bounds on the Chebyshev distance (in cells) to the nearest
+            // occupied cell; value d means cells [0..d-1] from the current one are empty.
+            //  * distField: exact per-cell distance, rebuilt off-thread (all ones while stale);
+            //  * super-chunk distance: always consistent with the uploaded occupancy, computed
+            //    from the distance dSC (in 8-cell super-chunks) to the nearest non-empty or
+            //    unloaded super-chunk: at least 8*(dSC-1) + 1 + the distance to the nearest face.
+            // We skip d-1 EXTRA cells by actually stepping the DDA d-1 more times (so no
+            // cell-coordinate desync); the standard step at the bottom advances 1 more cell.
+            int d = distField ? (int)distField[chunkIdx] : 1;
+            const int dSC = (int)(scd & 0x7Fu);
+            if (dSC > 0)
+            {
+                const uint32_t m = chunkIdx & 511u;
+                const int lx = (int)Compact1By2Device(m);
+                const int ly = (int)Compact1By2Device(m >> 1);
+                const int lz = (int)Compact1By2Device(m >> 2);
+                const int face = min(min(min(lx, 7 - lx), min(ly, 7 - ly)), min(lz, 7 - lz));
+                d = max(d, 8 * (dSC - 1) + 1 + face);
+            }
+            // Skipped cells are cheap and bounded by the grid, so they do not use up the step budget.
+            for (int k = 1; k < d; ++k)
+            {
+                if (tmx < tmy && tmx < tmz) {
+                    cx += sx; tmx += tdx;
+                    hitNormal = make_float3((float)sx, 0.0f, 0.0f);
+                } else if (tmy <= tmx && tmy < tmz) {
+                    cy += sy; tmy += tdy;
+                    hitNormal = make_float3(0.0f, (float)sy, 0.0f);
+                } else {
+                    cz += sz; tmz += tdz;
+                    hitNormal = make_float3(0.0f, 0.0f, (float)sz);
+                }
                 if ((unsigned)cx >= (unsigned)lW ||
                     (unsigned)cy >= (unsigned)lH ||
                     (unsigned)cz >= (unsigned)lD)
@@ -913,27 +948,55 @@ __device__ bool RaytraceFast(int maxSteps, float3 origin, float3 ray,
         }
         else
         {
-            const uint32_t brickSlot = bricks.indices[chunkIdx];
-            if (brickSlot != UINT32_MAX)
+            const uint32_t brickSlot = view.indices[chunkIdx];
+            if (brickSlot == BRICK_SOLID)
             {
-                const uint32_t* brickData =
-                    bricks.data + (size_t)brickSlot * bricks.brick_words;
+                // Uniform solid cell: nothing is stored, the ray hits where it enters.
+                // hitNormal already holds the entry face (zero if the ray starts inside).
+                const bool startedInside = hitNormal.x == 0.0f && hitNormal.y == 0.0f && hitNormal.z == 0.0f;
+                if (insideRun || (ignoreInsideHit && startedInside))
+                {
+                    // Walk out of the solid region the ray was handed over in: neither its far
+                    // side cells nor their faces are real surfaces.
+                    insideRun = true;
+                    DDA_OUTER_STEP();
+                    continue;
+                }
+                const float tEntry = fmaxf(0.0f, fmaxf(AxisEntryTime(tmx, tdx, dx),
+                                        fmaxf(AxisEntryTime(tmy, tdy, dy), AxisEntryTime(tmz, tdz, dz))));
+                hitPos.x = (ox + tEntry * dx) * (float)factor;
+                hitPos.y = (oy + tEntry * dy) * (float)factor;
+                hitPos.z = (oz + tEntry * dz) * (float)factor;
+                hitLod = (int)view.sc_lod[chunkIdx / CELLS_PER_SC_TILE];
+                hit = true;
+                goto done;
+            }
+            if (brickSlot != BRICK_EMPTY)
+            {
+                // A brick's voxel resolution is set by its super-chunk's LOD.
+                const int brickLod = (int)view.sc_lod[chunkIdx / CELLS_PER_SC_TILE];
+                const int   bd     = baseBrickDim >> brickLod;
+                const float fbd    = (float)bd;
+                const float inv_bd = 1.0f / fbd;
 
-                const BrickBounds bounds = bricks.bounds[brickSlot];
-                const float invBrickDim = 1.0f / fbd;
+                const uint32_t header = pool[brickSlot];
+                const uint32_t* brickData = pool + (size_t)brickSlot + 1;
+
+                const float invBrickDim = inv_bd;
                 const float3 boundsMin = make_float3(
-                    (float)cx + (float)bounds.min_x * invBrickDim,
-                    (float)cy + (float)bounds.min_y * invBrickDim,
-                    (float)cz + (float)bounds.min_z * invBrickDim);
+                    (float)cx + (float)(header & 31u) * invBrickDim,
+                    (float)cy + (float)((header >> 5) & 31u) * invBrickDim,
+                    (float)cz + (float)((header >> 10) & 31u) * invBrickDim);
                 const float3 boundsMax = make_float3(
-                    (float)cx + (float)(bounds.max_x + 1u) * invBrickDim,
-                    (float)cy + (float)(bounds.max_y + 1u) * invBrickDim,
-                    (float)cz + (float)(bounds.max_z + 1u) * invBrickDim);
+                    (float)cx + (float)(((header >> 15) & 31u) + 1u) * invBrickDim,
+                    (float)cy + (float)(((header >> 20) & 31u) + 1u) * invBrickDim,
+                    (float)cz + (float)(((header >> 25) & 31u) + 1u) * invBrickDim);
                 float3 boundsEntry;
                 float3 boundsNormal;
                 if (!RayIntersectsAABB(make_float3(ox, oy, oz), ray,
                     boundsMin, boundsMax, &boundsEntry, &boundsNormal))
                 {
+                    insideRun = false;   // the ray crosses this brick without touching its voxels
                     DDA_OUTER_STEP();
                     continue;
                 }
@@ -947,8 +1010,8 @@ __device__ bool RaytraceFast(int maxSteps, float3 origin, float3 ray,
                 // and must be ignored or the entry time becomes NaN.
                 float tEntry = fmaxf(0.0f, fmaxf(AxisEntryTime(tmx, tdx, dx),
                                         fmaxf(AxisEntryTime(tmy, tdy, dy), AxisEntryTime(tmz, tdz, dz))));
-                const float tExit = fminf(AxisExitTime(tmx, dx),
-                                    fminf(AxisExitTime(tmy, dy), AxisExitTime(tmz, dz)));
+                const float tExit = fminf(fminf(AxisExitTime(tmx, dx),
+                                    fminf(AxisExitTime(tmy, dy), AxisExitTime(tmz, dz))), tLimit);
 
                 float boundsEntryT = 0.0f;
                 const float adx = fabsf(dx), ady = fabsf(dy), adz = fabsf(dz);
@@ -985,6 +1048,9 @@ __device__ bool RaytraceFast(int maxSteps, float3 origin, float3 ray,
                 // correct boundary normal rather than (0,0,0).
                 float3 innerNormal = hitNormal;
                 bool innerHit = false;
+                // Still inside the solid region the ray was handed over in: skip solid voxels until the
+                // first empty one (a face between two solid voxels is not a surface).
+                bool skipRun = insideRun;
                 constexpr int maxInnerSteps = 512; // sanity limit to avoid infinite loops
                 int is = 0;
                 for (; is < maxInnerSteps; ++is)
@@ -1001,7 +1067,9 @@ __device__ bool RaytraceFast(int maxSteps, float3 origin, float3 ray,
                         break;
 
                     const uint32_t vi = GetSampleIndex(bx, by, bz, bd, bd);
-                    if ((brickData[vi >> 5] >> (vi & 31)) & 1u)
+                    const bool solidVoxel = ((brickData[vi >> 5] >> (vi & 31)) & 1u) != 0;
+                    const bool zeroNormal = innerNormal.x == 0.0f && innerNormal.y == 0.0f && innerNormal.z == 0.0f;
+                    if (solidVoxel && !skipRun && !(ignoreInsideHit && zeroNormal))
                     {
                         const float globalT = tEntry + it;
                         // World-space hit: start_world = origin, move globalT in
@@ -1011,9 +1079,13 @@ __device__ bool RaytraceFast(int maxSteps, float3 origin, float3 ray,
                         hitPos.z = (oz + globalT * dz) * (float)factor;
                         hitNormal = innerNormal;
                         innerHit = true;
+                        hitLod = brickLod;
                         break;
                     }
-
+                    if (solidVoxel)
+                        skipRun = true;      // handed over inside a solid voxel: keep walking until it ends
+                    else
+                        skipRun = false;
                     // Step inner DDA
                     if (itmx < itmy && itmx < itmz) {
                         bx += sx; itmx += itdx;
@@ -1028,10 +1100,10 @@ __device__ bool RaytraceFast(int maxSteps, float3 origin, float3 ray,
                 }
 
                 total += is;
+                insideRun = skipRun;
                 if (innerHit) { hit = true; goto done; }
             }
-            // Occupied chunk with UINT32_MAX slot means it's marked occupied in the
-            // low-res bitmask but has no brick data — treat as empty and continue.
+            // BRICK_EMPTY with the occupancy bit set cannot happen (both are written together).
         }
 
         // ---- Advance outer DDA one cell ----
@@ -1044,7 +1116,157 @@ done:
     out_steps  = total;
     out_normal = hitNormal;
     if (hit) out_pos = hitPos;
+    if (out_lod) *out_lod = hitLod;
     return hit;
+}
+
+// True when the super-chunk of `view` that contains the camera-relative point has data.
+__device__ bool ScResidentAt(const CascadeView& view, int3 dims, int factor, float3 rel)
+{
+    const float invCell = 1.0f / (float)factor;
+    const float inv = 1.0f / view.scale;
+    const int cx = (int)floorf((view.origin.x + rel.x * inv) * invCell);
+    const int cy = (int)floorf((view.origin.y + rel.y * inv) * invCell);
+    const int cz = (int)floorf((view.origin.z + rel.z * inv) * invCell);
+    if ((unsigned)cx >= (unsigned)dims.x || (unsigned)cy >= (unsigned)dims.y || (unsigned)cz >= (unsigned)dims.z)
+        return false;
+    const int tx = wrap(cx + view.cell_offset.x, dims.x);
+    const int ty = wrap(cy + view.cell_offset.y, dims.y);
+    const int tz = wrap(cz + view.cell_offset.z, dims.z);
+    const uint32_t idx = GetSampleIndex(tx, ty, tz, dims.x, dims.y);
+    return (view.sc_dist[idx >> 9] & SC_NOT_RESIDENT) == 0;
+}
+
+__device__ __noinline__ bool FallbackTrace(int maxSteps, const CascadeTable& table, int from,
+    float3 a, float3 ray, float length, float3 entryNormal,
+    int& out_steps, float3& out_normal, float3& out_pos, int* out_lod, int& out_cascade)
+{
+    const int factor = (int)table.brick_dim;
+    const float3 mid = make_float3(a.x + ray.x * length * 0.5f, a.y + ray.y * length * 0.5f,
+                                   a.z + ray.z * length * 0.5f);
+    out_steps = 0;
+    for (int j = from + 1; j < table.count; ++j)
+    {
+        const CascadeView& v = table.view[j];
+        if (!ScResidentAt(v, table.dims, factor, mid))
+            continue;
+        // The segment lies inside one super-chunk of cascade j, which has data: it is authoritative.
+        const float inv = 1.0f / v.scale;
+        const float3 o = make_float3(v.origin.x + a.x * inv, v.origin.y + a.y * inv, v.origin.z + a.z * inv);
+        const float tLimit = length * inv / (float)factor;
+        int steps = 0;
+        const bool hit = RaytraceCascadeImpl<false>(maxSteps, o, ray, v, table.pool, table.dims, factor,
+                                                    /*ignoreInsideHit=*/false, tLimit, entryNormal, nullptr, j,
+                                                    steps, out_normal, out_pos, out_lod, nullptr);
+        out_steps = steps;
+        if (hit) out_cascade = j;
+        return hit;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// RaytraceWorld: trace a ray through the nested cascades, finest first.
+// originRel is relative to the camera (world units); the camera sits at the centre
+// of every cascade, whose boxes are strictly nested.  The ray is handed from a
+// cascade to the next one at the exit of its box, so ownership of each ray segment
+// is monotone.  startCascade > 0 (shadow rays) skips the finer cascades.
+// out_pos is relative to the camera (world units).
+// ---------------------------------------------------------------------------
+__device__ bool RaytraceWorld(const CascadeTable& table, int startCascade, float3 originRel, float3 dir,
+    int maxStepsPerCascade, int& out_steps, float3& out_normal, float3& out_posRel, int* out_lod, int* out_cascade)
+{
+    const int factor = (int)table.brick_dim;
+    const float3 dimsUnits = make_float3(
+        (float)(table.dims.x * factor), (float)(table.dims.y * factor), (float)(table.dims.z * factor));
+
+    float tWorld = 0.0f;   // distance already covered by finer cascades
+    int total = 0;
+    float3 lastNormal = make_float3(0.0f, 0.0f, 0.0f);
+
+    // Nothing is generated above the content slab of the last (highest) cascade: a ray that is
+    // above it and not descending can only see sky.
+    if (dir.y >= 0.0f && originRel.y > table.view[table.count - 1].y_max_rel)
+    {
+        out_steps = 0;
+        out_normal = lastNormal;
+        return false;
+    }
+
+    for (int k = startCascade; k < table.count; ++k)
+    {
+        const CascadeView& view = table.view[k];
+        const float inv = 1.0f / view.scale;
+        const float3 o = make_float3(
+            view.origin.x + (originRel.x + dir.x * tWorld) * inv,
+            view.origin.y + (originRel.y + dir.y * tWorld) * inv,
+            view.origin.z + (originRel.z + dir.z * tWorld) * inv);
+
+        // Exit of this cascade's box along the ray (grid units).
+        float sExit = FLT_INF;
+        if (dir.x > 0.0f) sExit = fminf(sExit, (dimsUnits.x - o.x) / dir.x);
+        else if (dir.x < 0.0f) sExit = fminf(sExit, (0.0f - o.x) / dir.x);
+        if (dir.y > 0.0f) sExit = fminf(sExit, (dimsUnits.y - o.y) / dir.y);
+        else if (dir.y < 0.0f) sExit = fminf(sExit, (0.0f - o.y) / dir.y);
+        if (dir.z > 0.0f) sExit = fminf(sExit, (dimsUnits.z - o.z) / dir.z);
+        else if (dir.z < 0.0f) sExit = fminf(sExit, (0.0f - o.z) / dir.z);
+        const float tExit = tWorld + fmaxf(sExit, 0.0f) * view.scale;
+
+        // Content slab of this cascade: above y_max_rel there is nothing to hit.  A ray that is
+        // above it and descending starts at the slab entry; otherwise the cascade is skipped.
+        float tTrace = tWorld;
+        bool trace = true;
+        if (originRel.y + dir.y * tWorld > view.y_max_rel)
+        {
+            if (dir.y >= 0.0f)
+                trace = false;
+            else
+            {
+                tTrace = (view.y_max_rel - originRel.y) / dir.y;
+                if (tTrace >= tExit) trace = false;
+            }
+        }
+
+        if (trace)
+        {
+            float3 oTrace = o;
+            if (tTrace > tWorld)
+            {
+                oTrace = make_float3(
+                    view.origin.x + (originRel.x + dir.x * tTrace) * inv,
+                    view.origin.y + (originRel.y + dir.y * tTrace) * inv,
+                    view.origin.z + (originRel.z + dir.z * tTrace) * inv);
+            }
+            int steps = 0;
+            float3 normal, pos;
+            int lod = 0;
+            int hitCascade = k;   // a hit in a super-chunk without data comes from a coarser cascade
+            if (RaytraceCascadeImpl<true>(maxStepsPerCascade, oTrace, dir, view, table.pool, table.dims, factor,
+                                /*ignoreInsideHit=*/k > startCascade, FLT_INF, make_float3(0.0f, 0.0f, 0.0f),
+                                &table, k, steps, normal, pos, &lod, &hitCascade))
+            {
+                const CascadeView& hitView = table.view[hitCascade];
+                out_steps = total + steps;
+                out_normal = normal;
+                out_posRel = make_float3((pos.x - hitView.origin.x) * hitView.scale,
+                                         (pos.y - hitView.origin.y) * hitView.scale,
+                                         (pos.z - hitView.origin.z) * hitView.scale);
+                if (out_lod) *out_lod = lod;
+                if (out_cascade) *out_cascade = hitCascade;
+                return true;
+            }
+            total += steps;
+            lastNormal = normal;
+        }
+
+        // Hand over to the next cascade at the exit of this box.
+        if (!(sExit < FLT_INF)) break;
+        tWorld = tExit;
+    }
+
+    out_steps = total;
+    out_normal = lastNormal;
+    return false;
 }
 
 RayTraceResults<float3> VoxelRaytracer3D::Raytrace(std::vector<float3> origin, std::vector<float3> ray)

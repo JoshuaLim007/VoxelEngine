@@ -12,6 +12,9 @@
     <CudaCompile Include="Renderer.cu">
       <Filter>Source Files</Filter>
     </CudaCompile>
+    <CudaCompile Include="PostProcess.cu">
+      <Filter>Source Files</Filter>
+    </CudaCompile>
     <CudaCompile Include="VoxelWorldBuilder.cu">
       <Filter>Source Files</Filter>
     </CudaCompile>
@@ -32,6 +35,9 @@
     <ClInclude Include="Renderer.cuh">
       <Filter>Source Files</Filter>
     </ClInclude>
+    <ClInclude Include="PostProcess.cuh">
+      <Filter>Source Files</Filter>
+    </ClInclude>
     <ClInclude Include="VoxelWorldBuilder.cuh">
       <Filter>Source Files</Filter>
     </ClInclude>
@@ -47,9 +53,15 @@
     <ClInclude Include="VirtualMap.h">
       <Filter>Source Files</Filter>
     </ClInclude>
+    <ClInclude Include="TerrainGenerator.h">
+      <Filter>Source Files</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="VariableRegistry.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="TerrainGenerator.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
   </ItemGroup>

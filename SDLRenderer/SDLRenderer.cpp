@@ -3,7 +3,10 @@
 
 #include "SDLRenderer.h"
 #include <SDL.h>
-#include <functional>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif#include <functional>
 #include <chrono>
 
 #undef main
@@ -15,6 +18,12 @@ bool Renderer::Init(int width, int height, float scale)
 {
     w = width / scale;
     h = height / scale;
+    // Use raw pixels: opt out of Windows DPI virtualization (otherwise a 1080p window is scaled up
+    // by the display scale and can cover a 1440p screen). Must run before any window is created.
+#ifdef _WIN32
+    SetProcessDPIAware();
+#endif
+    SDL_SetHint("SDL_WINDOWS_DPI_AWARENESS", "permonitorv2");
     int val = SDL_Init(SDL_INIT_VIDEO);
 
     // Create a window

@@ -45,7 +45,8 @@ namespace GPUDDA
 
 		void SetOrthoWindowSize(float2 windowSize);
 
-		void EnableFloatingOrigin(bool enable, float3 minFloatingOriginBounds, float3 maxFloatingOriginBounds);
+		// 0 = shaded terrain, 1 = tint every voxel by its total LOD (cascade + chunk LOD).
+		void SetDebugView(int mode);
 
 		void RenderScreen(
 			VoxelRaytracer3D* rt,
@@ -57,17 +58,15 @@ namespace GPUDDA
 			float3 camera_up,
 			float3 camera_right);
 
-		// Optimised path: uses BrickPool + distance-field skipping
-		// origin_* is the absolute camera position. Floating-origin wrapping is applied
-		// in double precision so the value passed into the kernel stays small.
-		void RenderScreenFast(
-			VoxelRaytracer3D* rt,
+		// Streamed world: camera-relative rays through the nested cascades described by
+		// `table` (built by ChunkStreamingManager for the same camera position).
+		// camera_world_y is only used for height-based colouring.
+		void RenderScreenCascades(
+			const CascadeTable& table,
 			uint32_t screen_width,
 			uint32_t screen_height,
 			void* d_screen_texture,
-			double origin_x,
-			double origin_y,
-			double origin_z,
+			double camera_world_y,
 			float3 camera_fwd,
 			float3 camera_up,
 			float3 camera_right);

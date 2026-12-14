@@ -253,19 +253,53 @@ namespace GPUDDA {
 	};
 
 	// -----------------------------------------------------------------------
-	// BrickPool: contiguous GPU buffer replacing scattered VoxelBuffer3D*
-	// Each occupied low-res cell ("brick") is stored sequentially.
-	// indices[cell_idx] == UINT32_MAX  →  empty cell (skip immediately)
-	// indices[cell_idx] == k           →  brick data at data[k * brick_words]
+	// Cell storage (see ChunkStreamingManager): a low-res cell is one brick of
+	// 32 * 2^cascade world units; its state is in indices[]:
+	//   BRICK_EMPTY (UINT32_MAX)   no voxels
+	//   BRICK_SOLID (UINT32_MAX-1) every voxel solid, nothing stored
+	//   otherwise                  word offset into the shared pool:
+	//        pool[o]       header: tight voxel bounds, 5 bits per component
+	//        pool[o+1...]  packed voxel bits (tiled Morton order)
+	// The voxel resolution of a brick depends on its super-chunk's LOD:
+	// brick_dim >> sc_lod[cell / 512] voxels per axis.  Cells are stored in tiled
+	// Morton order, so one super-chunk (8^3 cells) is one contiguous 512 tile.
 	// -----------------------------------------------------------------------
-	struct BrickPool {
-		uint32_t* data = nullptr;     // flat packed-bit array for all bricks
-		uint32_t* indices = nullptr;  // per-chunk offset, UINT32_MAX = empty
-		const BrickBounds* bounds = nullptr; // tight occupied-voxel bounds per pool slot
-		uint32_t  brick_words = 0;    // uint32_t words per brick = ceil(factor^3/32)
-		uint32_t  brick_dim = 0;      // = factor (brick is brick_dim^3 voxels)
+	constexpr uint32_t BRICK_EMPTY = 0xFFFFFFFFu;
+	constexpr uint32_t BRICK_SOLID = 0xFFFFFFFEu;
+	constexpr uint32_t CELLS_PER_SC_TILE = 512;
+	// sc_dist[sc] = distance (low 7 bits) | SC_NOT_RESIDENT when the super-chunk has no data yet:
+	// the tracer then looks for the position in the next coarser cascades instead of seeing air.
+	constexpr uint8_t  SC_NOT_RESIDENT = 0x80;
+
+	// Number of nested cascades (each one doubles the scale of the previous one).
+	constexpr uint32_t MAX_CASCADES = 10;
+
+	// One cascade as seen by the tracer.  The camera sits at `origin` (grid units, 1 cell =
+	// brick_dim units) inside the cascade's resident window; `cell_offset` maps a window
+	// cell to its slot in the toroidal arrays and is already reduced modulo the grid size.
+	// (Plain data on purpose: the table lives in a __device__ variable.)
+	struct CascadeView {
+		const uint32_t* occupancy;  // per-cell occupancy bits
+		const uint32_t* indices;    // per-cell state / word offset
+		const uint8_t*  dist;       // empty-space distance field (per cell, rebuilt off-thread)
+		const uint8_t*  sc_dist;    // per super-chunk distance (in super-chunks) to the nearest non-empty one, | SC_NOT_RESIDENT
+		const uint8_t*  sc_lod;     // per super-chunk LOD
+		int3   cell_offset;
+		float3 origin;
+		float  scale;               // world units per grid unit (2^cascade)
+		float  y_max_rel;           // highest world y with content in this cascade, relative to the camera
 	};
 
+	struct CascadeTable {
+		const uint32_t* pool;       // brick pool shared by all cascades
+		int3  dims;                 // grid size in cells (identical for all cascades)
+		uint32_t brick_dim;         // voxels per brick axis at LOD 0
+		int   count;
+		CascadeView view[MAX_CASCADES];
+	};
+
+	// Number of LOD levels a super-chunk can be generated at (brick dim 32 >> lod).
+	constexpr uint32_t LOD_COUNT = 5;
 	constexpr size_t MAX_STEPS = 2048;
 
 	template<typename T, size_t N>
@@ -319,14 +353,16 @@ namespace GPUDDA {
 		DDARayResults<float3>& Results
 	);
 
-	[[deprecated("Use RaytraceFast instead")]]
+	[[deprecated("Use RaytraceWorld instead")]]
 	__device__ bool Raytrace(int maxSteps, float3 origin, float3 ray, VoxelBuffer3D chunks, VoxelBuffer3D* chunksData, Bounds3Df* chunkBoundingBoxes, int factor,
 		int& out_steps, float3& out_normal, float3& out_hit);
 
-	// Optimised path: uses BrickPool (no pointer-chasing) + distance-field skipping
-	__device__ bool RaytraceFast(int maxSteps, float3 origin, float3 ray,
-		VoxelBuffer3D chunks, BrickPool bricks, const uint8_t* distField,
-		int factor, int& out_steps, float3& out_normal, float3& out_pos);
+	// Camera-relative trace through all cascades (finest first); positions are in world units.
+	// Where a cascade has no data yet (streaming), coarser cascades are used instead of air;
+	// out_cascade is the cascade that was actually hit.
+	__device__ bool RaytraceWorld(const CascadeTable& table, int startCascade, float3 originRel, float3 dir,
+		int maxStepsPerCascade, int& out_steps, float3& out_normal, float3& out_posRel,
+		int* out_lod = nullptr, int* out_cascade = nullptr);
 
 	class VoxelRaytracer3D {
 	private:
@@ -355,18 +391,6 @@ namespace GPUDDA {
 		uint32_t* gpu_VoxelBufferGridData = nullptr;
 		std::vector<uint32_t*> gpu_VoxelBufferDataGridPointers{};
 		float3 dimensions{};
-
-		// BrickPool + DistanceField GPU resources
-		BrickPool gpu_BrickPool{};
-		uint32_t* gpu_BrickPoolData = nullptr;
-		uint32_t* gpu_BrickIndices = nullptr;
-		BrickBounds* gpu_BrickBounds = nullptr;
-		uint8_t*  gpu_DistField = nullptr;
-
-		// Set true when streaming manager owns all GPU voxel memory.
-		// Prevents Free() from double-freeing externally owned pointers.
-		bool uses_external_streaming_ = false;
-
 	public:
 		VoxelRaytracer3D(size_t count) {
 			resultsCPU = RayTraceResults<float3>(count);
@@ -394,12 +418,6 @@ namespace GPUDDA {
 		}
 		Bounds3Df* GetVoxelBufferDataBounds() {
 			return gpu_VoxelBufferDataBounds;
-		}
-		BrickPool GetBrickPool() const {
-			return gpu_BrickPool;
-		}
-		uint8_t* GetDistanceField() const {
-			return gpu_DistField;
 		}
 
 		int GetFactor() const {
@@ -434,27 +452,6 @@ namespace GPUDDA {
 				gpu_VoxelBufferDataBounds = nullptr;
 			}
 
-			// Free BrickPool + DistanceField
-			if (gpu_BrickPoolData != nullptr) {
-				cudaFree(gpu_BrickPoolData);
-				gpu_BrickPoolData = nullptr;
-				gpu_BrickPool.data = nullptr;
-			}
-			if (gpu_BrickIndices != nullptr) {
-				cudaFree(gpu_BrickIndices);
-				gpu_BrickIndices = nullptr;
-				gpu_BrickPool.indices = nullptr;
-			}
-			if (gpu_BrickBounds != nullptr && !uses_external_streaming_) {
-				cudaFree(gpu_BrickBounds);
-				gpu_BrickBounds = nullptr;
-				gpu_BrickPool.bounds = nullptr;
-			}
-			if (gpu_DistField != nullptr && !uses_external_streaming_) {
-				cudaFree(gpu_DistField);
-				gpu_DistField = nullptr;
-			}
-
 			if (d_results != nullptr) {
 				cudaFree(d_results);
 				d_results = nullptr;
@@ -481,21 +478,6 @@ namespace GPUDDA {
 		void UploadVoxelBuffer(const GPUDDA::VoxelBuffer3D& buff);
 		void UploadVoxelBufferDatas(GPUDDA::VoxelBuffer3D* buff, size_t count);
 		void UploadVoxelBufferDataBounds(Bounds3Df* bounds, size_t count);
-		// New optimised upload path
-		void UploadBrickPool(const std::vector<uint32_t>& pool_data,
-		                     const std::vector<uint32_t>& indices,
-		                     uint32_t brick_words, uint32_t brick_dim);
-		void UploadDistanceField(const uint8_t* df, size_t count);
-
-		// Bind externally-owned streaming GPU resources.
-		// After this call the streaming manager owns all GPU voxel memory;
-		// VoxelRaytracer3D will not free those pointers in its destructor.
-		void BindStreamingResources(
-			uint32_t* d_pool_data, uint32_t* d_indices, BrickBounds* d_brick_bounds,
-			uint32_t  brick_words, uint32_t  brick_dim,
-			uint8_t*  d_dist_field,
-			uint32_t* d_lowres_bits,
-			uint16_t  lr_w, uint16_t lr_h, uint16_t lr_d);
 		RayTraceResults<float3> Raytrace(std::vector<float3> origin, std::vector<float3> ray);
 	};
 
@@ -638,137 +620,6 @@ namespace GPUDDA {
 		low_res_buffer.dimensions[1] = low_res_rows;
 		low_res_buffer.dimensions[0] = low_res_cols;
 		return std::make_tuple(low_res_buffer, low_res_grid_data, low_res_per_chunk_bounds);
-	}
-
-	// -----------------------------------------------------------------------
-	// V2: returns BrickPool (contiguous) + Chebyshev distance field instead
-	// of scattered VoxelBuffer3D* / Bounds3Df*.
-	// Returns: (low_res_buffer, brick_pool_data, brick_indices,
-	//           brick_words, dist_field)
-	// -----------------------------------------------------------------------
-	static std::tuple<VoxelBuffer3D,
-	                  std::vector<uint32_t>,  // packed brick bit data
-	                  std::vector<uint32_t>,  // brick index table
-	                  uint32_t,               // brick_words
-	                  std::vector<uint8_t>>   // Chebyshev distance field
-	GenerateLowresVoxelBufferV2(const VoxelBuffer3D& originalData, int factor = 4)
-	{
-		const size_t lW = originalData.dimensions[0] / factor;
-		const size_t lH = originalData.dimensions[1] / factor;
-		const size_t lD = originalData.dimensions[2] / factor;
-		const size_t totalChunks = lW * lH * lD;
-		const uint32_t brick_voxels = (uint32_t)factor * factor * factor;
-		const uint32_t brick_words  = (brick_voxels + 31u) / 32u;
-
-		// ---- 1. Build occupancy + bricks in parallel ----
-		// uint8_t, not vector<bool>: the build below writes one entry per thread,
-		// and vector<bool> packs bits so those writes race.
-		std::vector<uint8_t>  occupied(totalChunks, 0);
-		// temporary: per-chunk bit data (only allocated for occupied chunks)
-		std::vector<std::vector<uint32_t>> tmp_bricks(totalChunks);
-
-		const size_t hwConc = std::max<size_t>(1, std::thread::hardware_concurrency());
-		const size_t cpt    = (totalChunks + hwConc - 1) / hwConc;
-
-		auto buildChunk = [&](size_t tid) {
-			size_t start = tid * cpt;
-			size_t end   = std::min(start + cpt, totalChunks);
-			for (size_t tI = start; tI < end; ++tI) {
-				uint32_t cx{}, cy{}, cz{};
-				GetPositionFromSampleIndex((uint32_t)tI, (uint32_t)lW, (uint32_t)lH, cx, cy, cz);
-
-				bool any = false;
-				std::vector<uint32_t> words(brick_words, 0u);
-
-				for (int dz = 0; dz < factor; ++dz) {
-					for (int dy = 0; dy < factor; ++dy) {
-						for (int dx = 0; dx < factor; ++dx) {
-							uint32_t hiIdx = GetSampleIndex(
-								dx + factor * cx,
-								dy + factor * cy,
-								dz + factor * cz,
-								originalData.dimensions[0], originalData.dimensions[1]);
-							if (originalData.grid[hiIdx]) {
-								uint32_t lo = GetSampleIndex(dx, dy, dz, factor, factor);
-								words[lo >> 5] |= (1u << (lo & 31));
-								any = true;
-							}
-						}
-					}
-				}
-				occupied[tI] = any ? 1u : 0u;
-				if (any) tmp_bricks[tI] = std::move(words);
-			}
-		};
-
-		std::vector<std::thread> threads;
-		threads.reserve(hwConc);
-		for (size_t t = 0; t < hwConc; ++t) threads.emplace_back(buildChunk, t);
-		for (auto& th : threads) th.join();
-
-		// ---- 2. Pack bricks into contiguous pool ----
-		std::vector<uint32_t> brick_indices(totalChunks, UINT32_MAX);
-		std::vector<uint32_t> pool_data;
-		uint32_t nextSlot = 0;
-		for (size_t i = 0; i < totalChunks; ++i) {
-			if (occupied[i]) {
-				brick_indices[i] = nextSlot++;
-				pool_data.insert(pool_data.end(), tmp_bricks[i].begin(), tmp_bricks[i].end());
-			}
-		}
-
-		// ---- 3. Build low-res occupancy BitArray ----
-		BitArray low_res_grid(totalChunks, false);
-		for (size_t i = 0; i < totalChunks; ++i) low_res_grid[i] = occupied[i];
-
-		VoxelBuffer3D low_res_buffer;
-		low_res_buffer.grid        = low_res_grid;
-		low_res_buffer.dimensions[0] = (uint16_t)lW;
-		low_res_buffer.dimensions[1] = (uint16_t)lH;
-		low_res_buffer.dimensions[2] = (uint16_t)lD;
-
-		// ---- 4. Exact Chebyshev distance (multi-source BFS) ----
-		// The raytracer indexes X/Z toroidally, so the field must too. A fixed
-		// number of raster sweeps both overestimates distance (rays skip solids)
-		// and ignores the wrap seam.
-		std::vector<uint8_t> dist_field(totalChunks, 255u);
-		struct DFCell { uint16_t x, y, z; };
-		std::vector<DFCell> dfQueue;
-		dfQueue.reserve(totalChunks / 8 + 1);
-		for (int z = 0; z < (int)lD; ++z)
-		for (int y = 0; y < (int)lH; ++y)
-		for (int x = 0; x < (int)lW; ++x) {
-			const size_t idx = GetSampleIndex(x, y, z, (uint32_t)lW, (uint32_t)lH);
-			if (!occupied[idx]) continue;
-			dist_field[idx] = 0;
-			dfQueue.push_back({(uint16_t)x, (uint16_t)y, (uint16_t)z});
-		}
-		for (size_t head = 0; head < dfQueue.size(); ++head) {
-			const int x = dfQueue[head].x;
-			const int y = dfQueue[head].y;
-			const int z = dfQueue[head].z;
-			const uint8_t next = (uint8_t)(dist_field[GetSampleIndex(x, y, z, (uint32_t)lW, (uint32_t)lH)] + 1u);
-			if (next == 0) continue;
-			for (int dz = -1; dz <= 1; ++dz)
-			for (int dy = -1; dy <= 1; ++dy)
-			for (int dx = -1; dx <= 1; ++dx) {
-				if (!dx && !dy && !dz) continue;
-				int ny = y + dy;
-				if (ny < 0 || ny >= (int)lH) continue;
-				int nx = x + dx;
-				int nz = z + dz;
-				nx %= (int)lW; if (nx < 0) nx += (int)lW;
-				nz %= (int)lD; if (nz < 0) nz += (int)lD;
-				const size_t ni = GetSampleIndex(nx, ny, nz, (uint32_t)lW, (uint32_t)lH);
-				if (dist_field[ni] <= next) continue;
-				dist_field[ni] = next;
-				dfQueue.push_back({(uint16_t)nx, (uint16_t)ny, (uint16_t)nz});
-			}
-		}
-
-		return std::make_tuple(low_res_buffer, std::move(pool_data),
-		                       std::move(brick_indices), brick_words,
-		                       std::move(dist_field));
 	}
 
 }; // namespace GPUDDA

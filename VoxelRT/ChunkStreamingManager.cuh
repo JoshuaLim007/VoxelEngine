@@ -4,37 +4,49 @@
 
 // ============================================================
 // ChunkStreamingManager
-// Camera-driven async voxel chunk streaming system.
+// Camera-driven, infinite, 3D voxel chunk streaming with
+// screen-space level of detail and nested LOD cascades.
 //
 // Design overview
 // ---------------
-// The world (4096 x 512 x 4096 voxels) is partitioned into
-// SuperChunks (SC_VOXEL_DIM^3 = 256^3 voxels each).  The
-// manager keeps only the SCs nearest to the camera loaded on
-// the GPU; the rest are generated on demand by a CPU thread
-// pool and transferred asynchronously, never blocking the
-// render thread.
+// The world is partitioned into SuperChunks (SCs).  Cascade k is a
+// complete resident window of WORLD_SC_X x Y x Z SCs centred on the
+// camera, at 2^k scale: an SC is 256 * 2^k world units wide, a cell
+// (brick) 32 * 2^k.  Cascade 0 holds the finest detail around the camera;
+// every further cascade doubles the reach (cascade 9 reaches ~2M units).
+// Each cascade's fixed GPU grid is a torus: an SC with key k lives in
+// physical slot (k mod window), so sliding a window never moves data.
 //
-// Chunk priority = view-alignment * distance weight, so chunks
-// directly ahead of the camera are built before ones behind.
+// Every SC has its own LOD.  At LOD l a brick cell holds (32 >> l)^3
+// voxels, so memory per brick drops 8x per level.  The voxel size that
+// is wanted at a distance follows from the screen (distance, fov,
+// resolution): a voxel should cover at most `pixel_threshold` pixels.  The
+// total level splits into cascade + LOD: l = total - k clamped to [0, 4].  Chunks that lie under a
+// finer cascade are never seen directly and use LOD 4.
+// The tracer walks cascades finest first, so each distance is served by the
+// cascade whose voxels are about one pixel.  Levels are re-evaluated every frame
+// with hysteresis; a change is a background regeneration swapped in at once.
 //
-// GPU memory layout (owned entirely by this manager)
+// Priority = proximity * view alignment; first loads beat refinements.
+//
+// GPU memory layout (per cascade, plus one pool shared by all)
 // ---------------------------------------------------
-//  d_pool_data_    : flat packed-bit array, MAX_POOL_BRICKS slots
-//  d_brick_indices_: per-brick slot (UINT32_MAX = not loaded)
-//  d_brick_bounds_ : tight occupied-voxel bounds for each pool slot
-//  d_dist_field_   : Chebyshev distance for empty-space skip
-//  d_lowres_bits_  : packed-bit occupancy for the low-res DDA grid
+//  d_pool_         : word-addressed brick pool (variable sized bricks)
+//  d_cell_index    : per cell: BRICK_EMPTY / BRICK_SOLID / pool word offset
+//  d_sc_lod        : per SC level of detail
+//  d_dist_field    : Chebyshev distance for empty-space skipping
+//  d_lowres_bits   : packed-bit occupancy of the cell grid
+// Cells use tiled Morton order, so one SC is one contiguous 512 cell tile
+// and only dirty SCs are uploaded.
 //
 // Thread safety
 // -------------
-// UpdateCamera() and FlushUploads() must be called from the
-// main (render) thread.  Background workers only write to the
-// upload_queue_ (mutex-protected).  All GPU and CPU state
-// arrays are touched exclusively on the main thread.
+// UpdateCamera() and FlushUploads() must be called from the main (render)
+// thread.  Workers only read the build queue and push to upload_queue_.
 // ============================================================
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <condition_variable>
 #include <list>
@@ -49,55 +61,66 @@
 #include <cuda_runtime.h>
 #include "VolumeRaytracer.cuh"
 #include "VirtualMap.h"
+#include "TerrainGenerator.h"
 
 namespace GPUDDA {
 
 // ============================================================
 // World / chunk dimension constants
 // ============================================================
-constexpr uint32_t STREAM_WORLD_VOXEL_X  = 4096;
-constexpr uint32_t STREAM_WORLD_VOXEL_Y  = 512;
-constexpr uint32_t STREAM_WORLD_VOXEL_Z  = 4096;
-
 // brick_dim must match the factor used in the renderer (32)
-constexpr uint32_t STREAM_BRICK_DIM      = 32;
+constexpr uint32_t STREAM_BRICK_DIM      = Terrain::BRICK_DIM;
 // Number of bricks per super-chunk axis
-constexpr uint32_t SC_BRICK_DIM          = 8;
-// Voxels per super-chunk axis
-constexpr uint32_t SC_VOXEL_DIM          = STREAM_BRICK_DIM * SC_BRICK_DIM; // 256
+constexpr uint32_t SC_BRICK_DIM          = Terrain::SC_BRICK_DIM;
+// World units per super-chunk axis in cascade 0
+constexpr uint32_t SC_VOXEL_DIM          = Terrain::SC_VOXEL_DIM; // 256
+constexpr uint32_t BRICKS_PER_SC         = Terrain::BRICKS_PER_SC; // 512
 
-// World dimensions in super-chunks
-constexpr uint32_t WORLD_SC_X            = STREAM_WORLD_VOXEL_X / SC_VOXEL_DIM; // 16
-constexpr uint32_t WORLD_SC_Y            = STREAM_WORLD_VOXEL_Y / SC_VOXEL_DIM; // 2
-constexpr uint32_t WORLD_SC_Z            = STREAM_WORLD_VOXEL_Z / SC_VOXEL_DIM; // 16
+// Resident window of every cascade, in super-chunks.  The world itself is unbounded in
+// X, Y and Z (keys are int32); only these windows around the camera are streamed.
+constexpr uint32_t WORLD_SC_X            = 32;
+constexpr uint32_t WORLD_SC_Y            = 8;
+constexpr uint32_t WORLD_SC_Z            = 32;
+constexpr uint32_t SC_TOTAL              = WORLD_SC_X * WORLD_SC_Y * WORLD_SC_Z;
 
-// Low-res grid dimensions (world in bricks, matches RaytraceFast)
-constexpr uint32_t LR_DIM_X              = STREAM_WORLD_VOXEL_X / STREAM_BRICK_DIM; // 128
-constexpr uint32_t LR_DIM_Y              = STREAM_WORLD_VOXEL_Y / STREAM_BRICK_DIM; // 16
-constexpr uint32_t LR_DIM_Z              = STREAM_WORLD_VOXEL_Z / STREAM_BRICK_DIM; // 128
-constexpr uint32_t LR_TOTAL              = LR_DIM_X * LR_DIM_Y * LR_DIM_Z;          // 262144
+// Low-res grid dimensions in cells (bricks); matches the tracer
+constexpr uint32_t LR_DIM_X              = WORLD_SC_X * SC_BRICK_DIM;
+constexpr uint32_t LR_DIM_Y              = WORLD_SC_Y * SC_BRICK_DIM;
+constexpr uint32_t LR_DIM_Z              = WORLD_SC_Z * SC_BRICK_DIM;
+constexpr uint32_t LR_TOTAL              = LR_DIM_X * LR_DIM_Y * LR_DIM_Z;
 
-// Bricks per super-chunk
-constexpr uint32_t BRICKS_PER_SC        = SC_BRICK_DIM * SC_BRICK_DIM * SC_BRICK_DIM; // 512
+static_assert(Terrain::MAX_LOD + 1 == static_cast<int>(LOD_COUNT), "LOD_COUNT must match the generator");
 
-// GPU pool: pre-allocated brick slots.
-// Sized to the world upper bound so pool exhaustion cannot happen under
-// the current streaming policy (ignoring memory pressure by design).
-constexpr uint32_t MAX_POOL_BRICKS       =
-    WORLD_SC_X * WORLD_SC_Y * WORLD_SC_Z * BRICKS_PER_SC;
+// Voxel pool capacity in 32-bit words (512 MiB), shared by all cascades.  It is a budget, not
+// a worst case: under pressure the farthest chunks are evicted and every LOD is coarsened.
+constexpr uint32_t POOL_WORDS            = 128u * 1024u * 1024u;
 
-//// Camera-relative render distance in world voxels.
-//// Scheduling/filtering is done in super-chunk coordinates derived from this.
-//constexpr float    STREAM_LOAD_RADIUS = 1024;
-//constexpr int      STREAM_RENDER_RADIUS_SC =
-//    static_cast<int>(STREAM_LOAD_RADIUS / static_cast<float>(SC_VOXEL_DIM));
+// Upper bound of the distance-field value (cells).
+constexpr uint32_t DF_MAX_SKIP           = 48;
 
 // Maximum count of in-flight chunk build requests (queued + currently building).
-constexpr uint32_t MAX_QUEUED_CHUNKS     = 128;
+constexpr uint32_t MAX_QUEUED_CHUNKS     = 384;
+
+// Per-frame integration budget (keeps the render thread from hitching).  The time budget below
+// is the real limit; these only bound the worst case.
+constexpr uint32_t MAX_INTEGRATE_CHUNKS_PER_FRAME = 384;
+constexpr uint32_t MAX_INTEGRATE_WORDS_PER_FRAME  = 2u * 1024u * 1024u; // 8 MiB
+
+// Look-ahead of the streamer: LOD and priority are evaluated where the camera will be in this
+// many seconds (capped), so chunks refine before the camera gets there.
+constexpr double PREDICT_SECONDS         = 0.6;
+constexpr double PREDICT_MAX_DISTANCE    = 1024.0;
+// Chunks that are not resident yet are first built at this LOD (cheap) and then refined.
+constexpr int    BOOTSTRAP_LOD           = 3;
+// Chunks under a finer cascade are only seen where the finer chunk is missing (the tracer falls
+// back to them), so they are kept at this fixed, cheap level.
+constexpr int    COVERED_LOD             = 3;
 
 // Background worker threads for chunk generation.
-// Uses hardware_concurrency - 1 (capped), or at least 1.
-constexpr uint32_t MAX_WORKER_THREADS    = 8;
+constexpr uint32_t MAX_WORKER_THREADS    = 4;
+
+// Wall-clock budget of chunk integration per frame (at least one chunk is always integrated).
+constexpr double INTEGRATE_BUDGET_MS     = 3.0;
 
 // ============================================================
 // Structs
@@ -105,46 +128,61 @@ constexpr uint32_t MAX_WORKER_THREADS    = 8;
 using ChunkKeyType = int32_t;
 struct ChunkKey {
     ChunkKeyType x, y, z;
+    ChunkKeyType c;   // cascade
     bool operator==(const ChunkKey& o) const {
-        return x == o.x && y == o.y && z == o.z;
+        return x == o.x && y == o.y && z == o.z && c == o.c;
     }
 };
 
 struct ChunkKeyHash {
     size_t operator()(const ChunkKey& k) const {
-        size_t h = static_cast<size_t>(k.x);
-        h = h * 2654435761u ^ static_cast<size_t>(k.y);
-        h = h * 2654435761u ^ static_cast<size_t>(k.z);
+        size_t h = static_cast<size_t>(static_cast<uint32_t>(k.x));
+        h = h * 2654435761u ^ static_cast<size_t>(static_cast<uint32_t>(k.y));
+        h = h * 2654435761u ^ static_cast<size_t>(static_cast<uint32_t>(k.z));
+        h = h * 2654435761u ^ static_cast<size_t>(static_cast<uint32_t>(k.c));
         return h;
     }
 };
 
-// Per-brick occupancy count within a finished super-chunk.
-// local_brick_seq[i]  = sequential index of brick i inside brick_data, or
-//                       UINT32_MAX when brick i is completely empty.
-// brick_data stores occupied-brick packed-bit data back to back;
-// sequential_index k starts at brick_data[k * brick_words].
+// A range of pool words (free-list entry or a chunk's storage block).
+struct FreeRange { uint32_t start, length; };
+
+// A chunk's bricks are stored in blocks of at most this many words.
+constexpr uint32_t MAX_POOL_BLOCK_WORDS = 16384;
+
+// A finished super-chunk build.
 struct ChunkBuildResult {
-    ChunkKey              key;
-    std::vector<uint32_t> brick_data;        // occupied_count * brick_words uint32_ts
-    std::vector<BrickBounds> brick_bounds;   // occupied_count, matches brick_data order
-    std::vector<uint32_t> local_brick_seq;   // BRICKS_PER_SC entries
-    uint32_t              occupied_count = 0;
-    bool                  canceled = false;
+    ChunkKey                key{};
+    int                     lod = 0;
+    bool                    bootstrap = false;
+    Terrain::SuperChunkData data;
+    bool                    canceled = false;
 };
 
-// Priority policy interface. Higher score means higher scheduling priority.
-class IChunkScoringPolicy {
-public:
-    virtual ~IChunkScoringPolicy() = default;
-    virtual float Score(const ChunkKey& camera_sc, const ChunkKey& candidate_sc) const = 0;
+// How LOD is chosen: a voxel should cover at most `pixel_threshold` pixels at the distance
+// of the chunk.
+struct LodSettings {
+    float fov_degrees      = 90.0f;   // vertical field of view
+    float screen_height    = 720.0f;  // pixels
+    float pixel_threshold  = 1.5f;    // max on-screen voxel size (pixels)
+    float hysteresis       = 0.25f;   // LOD levels of slack before a chunk is rebuilt
 };
 
-// Current default policy: Manhattan distance in super-chunk space.
-// This is quantized to chunk coordinates (not world-space float position).
-class ManhattanChunkScoringPolicy final : public IChunkScoringPolicy {
-public:
-    float Score(const ChunkKey& camera_sc, const ChunkKey& candidate_sc) const override;
+struct StreamingStats {
+    uint32_t loaded = 0;
+    uint32_t loaded_per_lod[LOD_COUNT] = {};
+    uint32_t loaded_per_cascade[MAX_CASCADES] = {};
+    uint32_t in_flight = 0;
+    uint32_t queued = 0;
+    uint64_t pool_used_words = 0;
+    uint64_t pool_total_words = POOL_WORDS;
+    uint32_t data_bricks = 0;
+    uint32_t solid_bricks = 0;
+    uint32_t starved = 0;   // chunks that could not get pool memory recently
+    bool     distance_field_valid = false;   // false while any field is reset to "no skipping"
+    float    lod_bias = 0.0f;                // LOD levels added by memory pressure
+    uint32_t cascades = 0;
+    uint32_t total_chunks = 0;               // chunks in all resident windows
 };
 
 // ============================================================
@@ -155,120 +193,189 @@ public:
     ChunkStreamingManager();
     ~ChunkStreamingManager();
 
-    // Allocate GPU pool, bind it to the raytracer, and launch workers.
-    // brick_words = ceil(STREAM_BRICK_DIM^3 / 32).
-    void Init(VoxelRaytracer3D* raytracer, uint32_t brick_words);
+    // Allocate the GPU pool and per-cascade grids and launch workers.
+    void Init(uint32_t cascade_count = MAX_CASCADES);
 
-    // Call once per frame: schedules loads based on camera state.
+    void SetLodSettings(const LodSettings& s) { lod_settings_ = s; }
+    const LodSettings& GetLodSettings() const { return lod_settings_; }
+    uint32_t CascadeCount() const { return static_cast<uint32_t>(cascades_.size()); }
+
+    // Call once per frame: schedules loads / LOD changes / evictions from the camera.
     // Camera position is double so chunk selection stays exact after a long flight.
     void UpdateCamera(double cam_x, double cam_y, double cam_z, float3 cam_fwd);
 
-    // Call once per frame: integrates all completed chunks into the GPU pool.
-    // Completed chunks outside render distance are dropped immediately.
-    // Returns true if GPU data changed.
-    bool FlushUploads(VoxelRaytracer3D* raytracer);
+    // Call once per frame: integrates completed chunks (within a budget) and
+    // uploads changed GPU state.  Returns true if GPU data changed.
+    bool FlushUploads();
 
-    // Blocking helper: processes uploads in a tight loop until at least
-    // min_chunks SCs near cam_pos are loaded.  Call before entering the
-    // render loop to avoid showing an empty world on startup.
-    void WaitForInitialChunks(VoxelRaytracer3D* raytracer, double cam_x, double cam_y, double cam_z, int min_chunks);
+    // Blocking helper: pumps the streamer until every cascade-0 SC within `radius_sc`
+    // (Chebyshev, in super-chunks) of the camera is resident, or the timeout hits.
+    void WaitForInitialChunks(double cam_x, double cam_y, double cam_z,
+                              int radius_sc, double timeout_seconds = 60.0);
 
-    // GPU resource accessors (pointers remain valid for lifetime of manager)
-    uint32_t* GetGPUBrickData()    const { return d_pool_data_;    }
-    uint32_t* GetGPUBrickIndices() const { return d_brick_indices_; }
-    BrickBounds* GetGPUBrickBounds() const { return d_brick_bounds_; }
-    uint8_t*  GetGPUDistField()    const { return d_dist_field_;    }
-    uint32_t* GetGPULowResBits()   const { return d_lowres_bits_;   }
-    uint32_t  BrickWords()         const { return brick_words_;      }
+    // Per-frame description of the cascades for the tracer: device pointers plus, for the
+    // given camera, each cascade's cell offset and the camera position in its grid.
+    CascadeTable BuildCascadeTable(double cam_x, double cam_y, double cam_z) const;
+
+    StreamingStats GetStats() const;
 
 private:
     VirtualMap<3> virtualMap;
+
+    // ---- per-SC resident state (main thread only), indexed by physical slot ----
+    struct Slot {
+        ChunkKey key{};
+        bool     loaded = false;
+        int      lod = 0;
+        // Pool storage: a chunk's bricks are split into blocks so that no allocation is larger
+        // than MAX_POOL_BLOCK_WORDS (a fragmented pool can still hold a big chunk).
+        std::vector<FreeRange> blocks;
+        uint32_t words = 0;      // pool words held (sum over blocks)
+        uint32_t data_bricks = 0;
+        uint32_t solid_bricks = 0;
+        float    distance = 0.f; // camera distance, refreshed whenever the cascade is scanned
+        uint64_t retry_frame = 0; // do not rebuild before this frame (pool pressure)
+        uint32_t fail_count = 0;  // consecutive pool refusals (exponential back-off)
+        // Coarse stand-in built so that something is visible quickly; it is refined to its
+        // canonical LOD (without hysteresis) as soon as possible.
+        bool     provisional = false;
+    };
+
+    struct BuildRequest {
+        ChunkKey key;
+        int      lod;
+        float    priority;
+        bool     first_load;
+        bool     bootstrap = false;   // coarse stand-in for a chunk that is not resident yet
+        bool operator<(const BuildRequest& o) const { return priority < o.priority; }
+    };
+
+    // One resident window at 2^index scale.
+    struct Cascade {
+        int      index = 0;
+        double   sc_size = 0.0;   // world units per super-chunk
+        double   scale = 1.0;     // world units per grid unit (2^index)
+
+        // GPU
+        uint32_t* d_cell_index  = nullptr;  // LR_TOTAL uint32_ts
+        uint8_t*  d_sc_lod      = nullptr;  // SC_TOTAL
+        uint8_t*  d_sc_dist     = nullptr;  // SC_TOTAL: super-chunk distance to the nearest non-empty one
+        uint8_t*  d_dist_field  = nullptr;  // LR_TOTAL
+        uint32_t* d_lowres_bits = nullptr;  // (LR_TOTAL + 31)/32
+
+        // Pinned (page-locked) host buffers.  Written only on the main thread; the GPU reads them
+        // through async DMA, so the next write waits for the copy.
+        uint32_t* pin_cell_index = nullptr;
+        uint8_t*  pin_dist_field = nullptr;
+        uint32_t* pin_lr_bits    = nullptr;
+        uint8_t*  pin_sc_lod     = nullptr;
+        uint8_t*  pin_sc_dist    = nullptr;
+
+        // Per-cell occupancy and per-SC load state; protected by occ_mutex_ for the brief
+        // snapshot the DF thread takes.
+        std::vector<uint8_t> occupancy;   // LR_TOTAL entries (0 or 1), tiled Morton
+        std::vector<uint8_t> sc_loaded;   // SC_TOTAL entries
+        std::vector<uint8_t> sc_nonempty; // SC_TOTAL entries (main thread): any occupied cell
+        bool sc_dist_dirty = false;
+
+        std::vector<Slot>     slots;      // SC_TOTAL, main thread only
+        std::vector<uint8_t>  sc_dirty;
+        std::vector<uint32_t> dirty_list;
+        bool df_gpu_dirty = false;
+        bool df_all_ones  = true;         // pinned DF holds the "no skipping" field
+
+        // Distance-field rebuild state; guarded by df_mutex_.
+        bool                 df_rebuild_requested = false;
+        uint64_t             df_epoch = 0;
+        std::vector<uint8_t> df_result;
+        bool                 df_result_ready = false;
+
+        // Window / scan state (main thread).
+        int64_t  floor_[3] = {0, 0, 0};        // floor(cam / sc_size)
+        bool     window_valid = false;
+        bool     scanned = false;
+        double   scan_cam[3] = {0, 0, 0};
+        float    scan_bias = 0.0f;
+        bool     backlog = false;              // something to look at again once `pending` is empty
+        uint64_t next_backlog_scan = 0;        // earliest frame of a backlog-only rescan
+        // Candidates found by the last scan (max-heap by priority); the best ones are moved into the
+        // build queue as it has room, so no cascade is starved by a finer one.
+        std::vector<BuildRequest> pending;
+    };
+    std::vector<Cascade> cascades_;
+
+    struct InFlight { int lod; };
+    // Main thread only: ownership of a key lasts until its result is consumed.
+    std::unordered_map<ChunkKey, InFlight, ChunkKeyHash> in_flight_;
+
+    // What a chunk should be built at, given its current state.  Returns false if nothing is needed.
+    bool PlanLod(const Slot* resident_slot, int cascade, bool covered, float lod_f, int& lod, bool& bootstrap) const;
+
     // ---- Worker thread ----
     void WorkerThread();
-    ChunkBuildResult BuildChunk(const ChunkKey& key);
+    ChunkBuildResult BuildChunk(const ChunkKey& key, int lod);
 
     // ---- Per-frame state integration ----
-    void IntegrateResult(const ChunkBuildResult& result);
-    void EvictChunk(const ChunkKey& key);
+    void IntegrateResult(ChunkBuildResult& result);
+    void EvictSlot(Cascade& c, uint32_t phys);
     void UploadGPUState();
     void WaitForPinnedCopies();
-    void InvalidateDistanceField();
     uint32_t PhysicalSuperChunkIndex(const ChunkKey& key) const;
-    bool IsWithinRenderDistance(const ChunkKey& key, const ChunkKey& cam_sc) const;
-    bool IsWithinStreamBounds(const ChunkKey& key, const ChunkKey& cam_sc) const;
+    bool IsWithinStreamBounds(const ChunkKey& key) const;
     bool IsBuildCancelled(const ChunkKey& key);
-    void RequestBuildCancel(const ChunkKey& key);
+    bool EvictFarthestBeyond(float distance);
+    uint32_t AllocWords(uint32_t count, float requester_distance);
+    struct Victim { float distance; uint32_t cascade; uint32_t phys; };
+    std::vector<Victim> victims_;       // max-heap by distance, rebuilt lazily once per frame
+    uint64_t victims_frame_ = ~0ull;
+    void ScanCascade(Cascade& c, std::vector<BuildRequest>& out);
+    static bool AllocateCascade(Cascade& c);
+    static void FreeCascade(Cascade& c);
+    static void BuildSuperChunkDistance(const Cascade& c, uint8_t* out);
+
+    // ---- LOD ----
+    float ChunkDistance(const ChunkKey& key) const;        // camera -> nearest point of the SC
+    float LodFloat(float distance) const;                  // continuous total LOD for a distance
+    // Chunk LOD of a cascade with hysteresis; current_lod < 0: none.  `covered` chunks (inside
+    // the next finer cascade's window) always use COVERED_LOD.
+    int   ResolveLod(float lod_f, int cascade, bool covered, int current_lod) const;
+    bool  LodAcceptable(float lod_f, int cascade, bool covered, int lod) const;
+    bool  IsCoveredByFinerCascade(const ChunkKey& key) const;
+    // True when a coarser cascade holds resident data at this chunk's position: the tracer falls
+    // back to it while the chunk streams in.  Without it the chunk is a hole.
+    bool  HasCoarserData(const ChunkKey& key) const;
+    float ChunkPriority(const ChunkKey& key, float distance, bool first_load) const;
+    void  UpdatePoolPressure();
 
     // ---- Distance field (rebuilt off the main thread) ----
-    // When occupancy changes, IntegrateResult/EvictChunk sets df_rebuild_requested_
-    // and signals df_cv_.  DFThread wakes, snapshots occupancy under occ_mutex_,
-    // computes the Chebyshev DF in the background, and stores the result.
-    // UploadGPUState picks it up on the next call without stalling the render loop.
+    // Plain chunk loads never make the published field unsafe (unloaded cells are
+    // seeds), so they only request a rebuild.  Evictions / LOD swaps that add
+    // occupancy bump the cascade's df_epoch, which discards in-flight builds and resets the
+    // field to "no skipping" until a fresh one is published.
     void DFThread();
-    void BuildDFFromSnapshot(const std::vector<uint8_t>& occ,
-                              const std::vector<bool>&    loaded,
-                              std::vector<uint8_t>&       out);
+    void BuildDF(const std::vector<uint8_t>& occ, const std::vector<uint8_t>& loaded,
+                 std::vector<uint8_t>& out);
+    void InvalidateDistanceField(Cascade& c);
+    void RequestDistanceFieldRebuild(Cascade& c);
 
     std::thread              df_thread_;
     std::atomic<bool>        df_shutdown_{false};
-    // df_mutex_ guards df_rebuild_requested_, df_result_, df_result_ready_
-    std::mutex               df_mutex_;
+    std::mutex               df_mutex_;     // guards the df_* fields of every cascade
     std::condition_variable  df_cv_;
-    bool                     df_rebuild_requested_ = false;
-    std::vector<uint8_t>     df_result_;
-    bool                     df_result_ready_      = false;
 
-    // ---- Slot allocator (contiguous-range free list) ----
-    struct FreeRange { uint32_t start, length; };
-    uint32_t AllocContig(uint32_t count);   // returns base slot or UINT32_MAX
+    // ---- Brick pool: contiguous-range free list, in words, shared by all cascades ----
+    uint32_t AllocContig(uint32_t count);   // returns base word or UINT32_MAX
     void     FreeContig (uint32_t base, uint32_t count);
-
-    // ---- Priority ----
-    float ChunkPriority(const ChunkKey& camera_sc, const ChunkKey& key) const;
-    std::unique_ptr<IChunkScoringPolicy> scoring_policy_;
-
-    // ---- GPU resources (owned by this manager) ----
-    uint32_t* d_pool_data_    = nullptr; // MAX_POOL_BRICKS * brick_words_ uint32_ts
-    uint32_t* d_brick_indices_= nullptr; // LR_TOTAL uint32_ts
-    BrickBounds* d_brick_bounds_ = nullptr; // MAX_POOL_BRICKS entries
-    uint8_t*  d_dist_field_   = nullptr; // LR_TOTAL uint8_ts
-    uint32_t* d_lowres_bits_  = nullptr; // (LR_TOTAL + 31)/32 uint32_ts
-
-    // ---- CPU shadow of GPU state ----
-    uint32_t  brick_words_ = 0;
-    uint32_t  lr_words_    = 0;   // (LR_TOTAL + 31) / 32
-
-    // Pinned (page-locked) host buffers.  cudaMallocHost guarantees DMA-direct
-    // transfers, so cudaMemcpyAsync truly returns to the CPU immediately.
-    // Written only on the main thread; GPU reads via async DMA.
-    uint32_t* pin_brick_indices_ = nullptr;  // LR_TOTAL entries
-    uint8_t*  pin_dist_field_    = nullptr;  // LR_TOTAL entries
-    uint32_t* pin_lr_bits_       = nullptr;  // lr_words_ entries (maintained incrementally)
-
-    // Per-brick occupancy and per-SC load state (main thread only).
-    // Protected by occ_mutex_ for the brief snapshot the DF thread takes.
-    std::vector<uint8_t> cpu_occupancy_;  // LR_TOTAL entries (0 or 1)
-    std::vector<bool>    cpu_sc_loaded_;  // WORLD_SC_X * Y * Z entries
-    mutable std::mutex   occ_mutex_;
-
-    bool gpu_state_dirty_ = false;
-    // True after cudaMemcpyAsync of the pinned shadows until the copy completes.
-    // The next CPU write to those buffers must wait, or the DMA reads torn data.
-    bool pinned_copy_pending_ = false;
-
-    // ---- Slot allocator ----
+    void     FreeBlocks(Slot& s);
     std::list<FreeRange>  free_ranges_;
+    uint64_t pool_used_words_ = 0;
+    uint32_t pool_words_ = POOL_WORDS;   // actual allocation (may be smaller if the GPU is short on memory)
+    uint32_t* d_pool_ = nullptr;
 
-    // ---- Loaded chunk registry (main thread only) ----
-    struct LoadedSC {
-        uint32_t base_slot;    // first GPU pool slot for this SC's occupied bricks
-        uint32_t brick_count;  // number of occupied bricks
-    };
-    std::unordered_map<ChunkKey, LoadedSC, ChunkKeyHash> loaded_;
+    uint32_t  lr_words_ = 0;   // (LR_TOTAL + 31) / 32
+    mutable std::mutex occ_mutex_;
 
-    // ---- In-flight set (chunks being built; protected by in_flight_mutex_) ----
-    std::unordered_set<ChunkKey, ChunkKeyHash> in_flight_;
-    std::mutex in_flight_mutex_;
+    bool pinned_copy_pending_ = false;
 
     // ---- Active build tracking + cancellation (worker + main thread) ----
     std::unordered_set<ChunkKey, ChunkKeyHash> building_;
@@ -280,22 +387,29 @@ private:
     std::atomic<bool>        shutdown_{false};
 
     // ---- Build request priority queue (max-heap by priority) ----
-    struct BuildRequest {
-        ChunkKey key;
-        float    priority;
-        bool operator<(const BuildRequest& o) const { return priority < o.priority; }
-    };
     std::priority_queue<BuildRequest> build_queue_;
-    std::mutex                        build_queue_mutex_;
+    mutable std::mutex                build_queue_mutex_;
     std::condition_variable           build_queue_cv_;
 
-    // ---- Completed build results (workers → main thread) ----
+    // ---- Completed build results (workers -> main thread) ----
     std::queue<ChunkBuildResult> upload_queue_;
     std::mutex                   upload_queue_mutex_;
+    std::list<ChunkBuildResult>  pending_results_; // drained, awaiting the per-frame budget
 
-    // ---- Camera snapshot (updated by UpdateCamera, read by FlushUploads) ----
-    mutable std::mutex cam_mutex_;
-    ChunkKey           cam_sc_snapshot_{0u, 0u, 0u};
+    // ---- Camera (main thread) ----
+    double   cam_pos_[3] = {0.0, 0.0, 0.0};     // real position: windows, eviction, slot mapping
+    double   pred_pos_[3] = {0.0, 0.0, 0.0};    // look-ahead position: LOD, priority, scan decisions
+    double   prev_cam_[3] = {0.0, 0.0, 0.0};
+    double   vel_[3] = {0.0, 0.0, 0.0};         // smoothed velocity, units per second
+    bool     vel_zero_ = true;
+    bool     have_prev_cam_ = false;
+    std::chrono::steady_clock::time_point last_camera_time_{};
+    float3   cam_fwd_ = {0.f, 0.f, 1.f};
+    uint64_t frame_ = 0;
+    LodSettings lod_settings_{};
+    float    lod_bias_ = 0.0f;        // extra LOD levels while the pool is under pressure
+    uint32_t pressure_events_ = 0;    // chunks refused by the pool since the last check
+    bool     camera_valid_ = false;
 };
 
 } // namespace GPUDDA

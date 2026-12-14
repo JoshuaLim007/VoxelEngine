@@ -1,0 +1,55 @@
+#ifndef __GPUDDA_POSTPROCESS_CUH__
+#define __GPUDDA_POSTPROCESS_CUH__
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+#include <cuda_runtime.h>
+
+namespace GPUDDA
+{
+	namespace Graphics
+	{
+		// One full-screen pass over BGRA8888 pixels. Reads `src`, writes `dst` (never the same buffer).
+		class PostProcessPass
+		{
+		public:
+			virtual ~PostProcessPass() = default;
+			virtual const char* Name() const = 0;
+			virtual void Apply(const void* src, void* dst, uint32_t width, uint32_t height, cudaStream_t stream) = 0;
+			bool enabled = true;
+		};
+
+		// Screen-space FXAA (luma edge detection + sub-pixel blend + edge-direction search).
+		class FXAAPass : public PostProcessPass
+		{
+		public:
+			const char* Name() const override { return "FXAA"; }
+			void Apply(const void* src, void* dst, uint32_t width, uint32_t height, cudaStream_t stream) override;
+		};
+
+		// Ordered chain of passes executed after the ray tracer. Ping-pongs between two internal
+		// buffers, so the input image is never modified.
+		class PostProcessor
+		{
+		public:
+			~PostProcessor();
+
+			PostProcessPass* AddPass(std::unique_ptr<PostProcessPass> pass);
+			PostProcessPass* FindPass(const std::string& name);
+
+			// Runs all enabled passes. Returns a device pointer to the final image: `input` when no
+			// pass is enabled, otherwise an internal buffer valid until the next Run/Resize.
+			const void* Run(const void* input, uint32_t width, uint32_t height, cudaStream_t stream = 0);
+
+		private:
+			void Resize(uint32_t width, uint32_t height);
+
+			std::vector<std::unique_ptr<PostProcessPass>> m_passes;
+			void* m_buffers[2] = { nullptr, nullptr };
+			size_t m_bytes = 0;
+		};
+	}
+}
+#endif

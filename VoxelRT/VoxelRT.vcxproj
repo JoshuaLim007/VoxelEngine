@@ -15,20 +15,24 @@
     <CudaCompile Include="cuda_noise.cu" />
     <CudaCompile Include="VolumeRaytracer.cu" />
     <CudaCompile Include="Renderer.cu" />
+    <CudaCompile Include="PostProcess.cu" />
     <CudaCompile Include="VoxelWorldBuilder.cu" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="ChunkStreamingManager.cuh" />
+    <ClInclude Include="TerrainGenerator.h" />
     <ClInclude Include="cuda_noise.cuh" />
     <ClInclude Include="VariableRegistry.h" />
     <ClInclude Include="VirtualMap.h" />
     <ClInclude Include="VolumeRaytracer.cuh" />
     <ClInclude Include="helper_math.h" />
     <ClInclude Include="Renderer.cuh" />
+    <ClInclude Include="PostProcess.cuh" />
     <ClInclude Include="VoxelWorldBuilder.cuh" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="VariableRegistry.cpp" />
+    <ClCompile Include="TerrainGenerator.cpp" />
   </ItemGroup>
   <PropertyGroup Label="Globals">
     <ProjectGuid>{35CD9DF1-B607-91A9-1E0E-3A390C53A9D7}</ProjectGuid>

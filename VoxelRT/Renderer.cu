@@ -29,34 +29,11 @@ RenderParams hFrameInfo = RenderParams(make_uint2(0, 0), 0, 90, make_float2(10, 
 
 DEVICE_VARIABLE(RenderParams, dFrameInfo)
 DEVICE_VARIABLE(GPUDDA::Graphics::Environment, g_env)
+DEVICE_VARIABLE(GPUDDA::CascadeTable, g_cascades)
 
-bool floatingOriginEnabled = false;
-float3 minFloatingOriginBounds = make_float3(0, 0, 0);
-float3 maxFloatingOriginBounds = make_float3(0, 0, 0);
-
-// Wrapped coordinate is in [min, max). Offset is an integer multiple of the period
-// and is computed with the same floor the streaming manager uses, so the two
-// cannot disagree at a chunk boundary the way fmod and floor can.
-void splitFloatingOrigin(double value, double minBound, double maxBound, double& wrapped, long long& voxelOffset) {
-	const double period = maxBound - minBound;
-	if (!(period > 0.0)) {
-		wrapped = value;
-		voxelOffset = 0;
-		return;
-	}
-	const double tiles = std::floor((value - minBound) / period);
-	const double offset = tiles * period;
-	wrapped = value - offset;
-	if (wrapped < minBound || wrapped >= maxBound)
-		wrapped = minBound;
-	voxelOffset = static_cast<long long>(std::llround(offset));
-}
-
-void Graphics::EnableFloatingOrigin(bool enable, float3  _minFloatingOriginBounds, float3 _maxFloatingOriginBounds) {
-	floatingOriginEnabled = enable;
-	minFloatingOriginBounds = _minFloatingOriginBounds;
-	maxFloatingOriginBounds = _maxFloatingOriginBounds;
-}
+// Steps allowed per cascade for camera rays / shadow rays.
+constexpr int kPrimarySteps = 640;
+constexpr int kShadowSteps = 256;
 
 __host__ __device__ void Graphics::GetDirections(float3 eularAngles, float3* forwad, float3* up, float3* right)
 {
@@ -217,35 +194,45 @@ __device__ int checkerboardRow(int x, int threadY)
 
 __device__ float3 skyColor(float3 rayDir)
 {
-	// Ray components are signed. Writing them raw clamps every negative
-	// channel to black, so half of the sky is missing.
-	return rayDir * 0.5f + make_float3(0.5f, 0.5f, 0.5f);
+	// Vertical gradient (horizon -> zenith) with a soft glow around the sun.
+	const float h = fminf(fmaxf(rayDir.y, 0.0f), 1.0f);
+	const float3 horizon = make_float3(0.72f, 0.82f, 0.95f);
+	const float3 zenith = make_float3(0.22f, 0.42f, 0.82f);
+	float3 c = lerp(horizon, zenith, powf(h, 0.6f));
+	if (rayDir.y < 0.0f)
+		c = lerp(horizon, make_float3(0.35f, 0.38f, 0.42f), fminf(-rayDir.y * 3.0f, 1.0f));
+	const float sun = fmaxf(dot(rayDir, normalize(g_env.LightDirection)), 0.0f);
+	c += make_float3(1.0f, 0.85f, 0.6f) * (powf(sun, 256.0f) * 1.5f + powf(sun, 8.0f) * 0.15f);
+	return c;
 }
 
-__device__ float3 shadeFast(float3 camPos, float3 normal, float3 position,
-	VoxelBuffer3D chunks, BrickPool bricks, const uint8_t* distField, int factor)
+// Shading of a hit found in `cascade`; posRel / the returned shadow ray are relative to the
+// camera in world units.  Shadow rays start in the hit's own cascade and only go outward.
+__device__ float3 shadeWorld(float3 normal, float3 posRel, int cascade)
 {
 	float3 lightDir = g_env.LightDirection;
 	const float ndotl = fmaxf(dot(normal, lightDir), 0.0f);
 	bool inShadow = false;
 	if (ndotl > 0.0f)
 	{
-		float3 shadowOrigin = position + normal * 0.02f;
+		// The bias grows with the cascade (voxels are 2^cascade bigger); it must stay
+		// well above the float spacing at the hit distance, which scales the same way.
+		const float bias = 0.02f * g_cascades.view[cascade].scale;
+		const float3 shadowOrigin = posRel + normal * bias;
 		float3 shadowNormal, shadowHit;
 		int steps = 0;
-		inShadow = RaytraceFast(MAX_STEPS, shadowOrigin, lightDir, chunks, bricks, distField, factor, steps, shadowNormal, shadowHit);
+		inShadow = RaytraceWorld(g_cascades, cascade, shadowOrigin, lightDir, kShadowSteps, steps, shadowNormal, shadowHit);
 	}
 
 	float3 color = ndotl * (inShadow ? 0.0f : 1.0f) * g_env.LightColor;
-	color += g_env.AmbientColor * lerp(0.25f, 1.0f, dot(normal, make_float3(0.0f, 1.0f, 0.0f)) * 0.5f + 0.5f);
+	color += g_env.AmbientColor * lerp(0.45f, 1.0f, dot(normal, make_float3(0.0f, 1.0f, 0.0f)) * 0.5f + 0.5f);
 
 	if (!inShadow)
 	{
-		float3 toCam = camPos - position;
-		const float dist2 = dot(toCam, toCam);
+		const float dist2 = dot(posRel, posRel);
 		if (dist2 > 1e-8f)
 		{
-			float3 viewDir = toCam * rsqrtf(dist2);
+			float3 viewDir = posRel * (-rsqrtf(dist2));
 			float3 reflectDir = reflect(-lightDir, normal);
 			float spec = powf(fmaxf(dot(viewDir, reflectDir), 0.0f), 32.0f) * 8.0f;
 			color += spec * g_env.LightColor;
@@ -263,7 +250,34 @@ __device__ float3 Tonemap(float3 color)
 	return tonemappedColor;
 }
 
-DEVICE_VARIABLE(float3, constantOriginOffset)
+DEVICE_VARIABLE(int, g_debugView)
+
+// Exponential distance fog (aerial perspective): ~5% at 4k units, ~70% at 100k, opaque by 300k.
+constexpr float kFogDensity = 1.2e-5f;
+
+// Tint by total LOD (cascade + chunk LOD) for the debug view: one hue per voxel-size doubling.
+__device__ float3 lodTint(int totalLod)
+{
+	const float h = fmodf((float)totalLod * 0.11f, 1.0f) * 6.0f;
+	const float3 c = make_float3(
+		fminf(fmaxf(fabsf(h - 3.0f) - 1.0f, 0.0f), 1.0f),
+		fminf(fmaxf(2.0f - fabsf(h - 2.0f), 0.0f), 1.0f),
+		fminf(fmaxf(2.0f - fabsf(h - 4.0f), 0.0f), 1.0f));
+	return lerp(make_float3(1.0f, 1.0f, 1.0f), c, 0.7f);
+}
+
+// Procedural albedo from world height and slope (no stored materials yet).
+__device__ float3 terrainAlbedo(float worldY, float3 normal)
+{
+	const float up = fmaxf(normal.y, 0.0f);
+	float3 rock = make_float3(0.46f, 0.42f, 0.38f);
+	float3 grass = make_float3(0.24f, 0.46f, 0.16f);
+	float3 snow = make_float3(0.92f, 0.94f, 0.98f);
+	float t = fminf(fmaxf((up - 0.55f) / 0.25f, 0.0f), 1.0f);
+	float3 c = lerp(rock, grass, t);
+	const float s = fminf(fmaxf((worldY - 380.0f) / 90.0f, 0.0f), 1.0f) * fminf(fmaxf((up - 0.4f) / 0.3f, 0.0f), 1.0f);
+	return lerp(c, snow, s);
+}
 
 __global__ void screenDispatch(float3 origin, float3 camera_fwd, float3 camera_up, float3 camera_right,
 	void* screen_texture, VoxelBuffer3D* chunks, VoxelBuffer3D* chunksData, Bounds3Df* chunkBoundingBoxes, int factor)
@@ -346,13 +360,11 @@ __global__ void screenDispatch(float3 origin, float3 camera_fwd, float3 camera_u
 }
 
 // ---------------------------------------------------------------------------
-// Fast kernel: BrickPool (no pointer-chasing) + distance-field empty-skip
+// Cascade kernel: camera-relative rays through the nested cascades (finest first)
 // ---------------------------------------------------------------------------
-__global__ void screenDispatchFast(float3 origin, float3 camera_fwd, float3 camera_up, float3 camera_right,
-	void* screen_texture, VoxelBuffer3D* chunks, BrickPool bricks, const uint8_t* distField, int factor)
+__global__ void screenDispatchCascades(float3 camera_fwd, float3 camera_up, float3 camera_right,
+	void* screen_texture, float camWorldY)
 {
-	origin += constantOriginOffset;
-
 	int x = blockIdx.x * blockDim.x + threadIdx.x;
 	int y = blockIdx.y * blockDim.y + threadIdx.y;
 
@@ -364,80 +376,42 @@ __global__ void screenDispatchFast(float3 origin, float3 camera_fwd, float3 came
 	const int screen_height = dFrameInfo.Resolution.y;
 	float2 uv = make_float2((x + 0.5f) / (float)screen_width, (y + 0.5f) / (float)screen_height);
 
-#ifdef ORTHO
-	float3 ray_dir;
-	getRayDirectionOrtho(camera_fwd, camera_up, camera_right, uv, dFrameInfo.OrthoSize, origin, ray_dir, origin);
-#else
-	auto ray_dir = getRayDirection(camera_fwd, camera_up, camera_right,
+	const float3 ray_dir = getRayDirection(camera_fwd, camera_up, camera_right,
 		make_uint2(screen_width, screen_height), make_float3(uv.x, uv.y, 0), dFrameInfo.Fov);
-#endif
 
 	int    steps;
-	float3 normal, hitPos;
-	bool hit = RaytraceFast(MAX_STEPS, origin, ray_dir, chunks[0], bricks, distField,
-		factor, steps, normal, hitPos);
+	float3 normal, hitRel;
+	int    hitLod = 0, hitCascade = 0;
+	const bool hit = RaytraceWorld(g_cascades, 0, make_float3(0.0f, 0.0f, 0.0f), ray_dir, kPrimarySteps,
+		steps, normal, hitRel, &hitLod, &hitCascade);
 	normal = -normal;
 
 	if (hit)
 	{
-#ifdef DEBUG_VIEW
-		//float dist = length(hitPos - origin);
-		//float3 hp = hitPos;
-		//hp.x = fmodf(hp.x / 128.0f, 1.0f + FLT_EPS_DDA);
-		//hp.y = fmodf(hp.y / 128.0f, 1.0f + FLT_EPS_DDA);
-		//hp.z = fmodf(hp.z / 128.0f, 1.0f + FLT_EPS_DDA);
-		//if      (x < screen_width>>1 && y < screen_height>>1)
-		//	setPixelColor(screen_texture, screen_width, screen_height, x, y, make_float3(normal.x, normal.y, normal.z));
-		//else if (x >= screen_width>>1 && y < screen_height>>1)
-		//	setPixelColor(screen_texture, screen_width, screen_height, x, y, make_float3(hp.x, hp.y, hp.z));
-		//else if (x >= screen_width>>1)
-		//	setPixelColor(screen_texture, screen_width, screen_height, x, y, make_float3(dist * 0.01f, 0, 0));
-		setPixelColor(screen_texture, screen_width, screen_height, x, y, make_float3(normal.x, normal.y, normal.z));
-#else
-		float3 color = shadeFast(origin, normal, hitPos, chunks[0], bricks, distField, factor);
+		const float dist = length(hitRel);
+		const float worldY = camWorldY + hitRel.y;
+		float3 albedo = terrainAlbedo(worldY, normal);
+		if (g_debugView == 1)
+			albedo = lodTint(hitLod + hitCascade);
+		float3 color = shadeWorld(normal, hitRel, hitCascade) * albedo * 1.4f;
 		color = Tonemap(color);
+		const float fog = 1.0f - expf(-dist * kFogDensity);
+		color = lerp(color, skyColor(ray_dir), fog);
 		setPixelColor(screen_texture, screen_width, screen_height, x, y, make_float3(color.x, color.y, color.z));
-#endif
 	}
 	else
 	{
 		setPixelColor(screen_texture, screen_width, screen_height, x, y, skyColor(ray_dir));
 	}
-
-#ifdef DEBUG_VIEW
-	//if (x < screen_width>>1 && y > screen_height>>1)
-	//setPixelColor(screen_texture, screen_width, screen_height, x, y, make_float3(steps / 256.0f, 0, 0));
-	//setPixelColor(screen_texture, screen_width, screen_height, x, y, make_float3(normal.x, normal.y, normal.z));
-#endif
 }
 
-#include "Logger.h"
-void Graphics::RenderScreenFast(VoxelRaytracer3D* rt, uint32_t screen_width, uint32_t screen_height,
-	void* d_screen_texture, double origin_x, double origin_y, double origin_z,
+void Graphics::RenderScreenCascades(const CascadeTable& table, uint32_t screen_width, uint32_t screen_height,
+	void* d_screen_texture, double camera_world_y,
 	float3 camera_fwd, float3 camera_up, float3 camera_right)
 {
 	hFrameInfo.Resolution = make_uint2(screen_width, screen_height);
-
-	float3 origin;
-	if (floatingOriginEnabled) {
-		double wrappedX, wrappedY, wrappedZ;
-		long long offX, offY, offZ;
-		splitFloatingOrigin(origin_x, minFloatingOriginBounds.x, maxFloatingOriginBounds.x, wrappedX, offX);
-		splitFloatingOrigin(origin_y, minFloatingOriginBounds.y, maxFloatingOriginBounds.y, wrappedY, offY);
-		splitFloatingOrigin(origin_z, minFloatingOriginBounds.z, maxFloatingOriginBounds.z, wrappedZ, offZ);
-		const int3 offset = make_int3(static_cast<int>(offX), static_cast<int>(offY), static_cast<int>(offZ));
-		GetGlobalRegistry().set("brickVoxelIndexOffset", offset);
-		origin = make_float3(static_cast<float>(wrappedX), static_cast<float>(wrappedY), static_cast<float>(wrappedZ));
-		Logger::getInstance().write("Camera Position", std::to_string(origin_x) + ", " + std::to_string(origin_y) + ", " + std::to_string(origin_z));
-		Logger::getInstance().write("World offset", std::to_string(offset.x) + ", " + std::to_string(offset.y) + ", " + std::to_string(offset.z));
-	}
-	else {
-		origin = make_float3(static_cast<float>(origin_x), static_cast<float>(origin_y), static_cast<float>(origin_z));
-		GetGlobalRegistry().set("brickVoxelIndexOffset", make_int3(0, 0, 0));
-	}
-
-	GetGlobalRegistry()
-		.set("dFrameInfo", hFrameInfo);
+	GetGlobalRegistry().set("g_cascades", table);
+	GetGlobalRegistry().set("dFrameInfo", hFrameInfo);
 
 	uint32_t dispatch_h = screen_height;
 	if (ENABLE_CHECKERBOARD_RENDER) dispatch_h = (screen_height + 1u) >> 1;
@@ -445,16 +419,15 @@ void Graphics::RenderScreenFast(VoxelRaytracer3D* rt, uint32_t screen_width, uin
 	dim3 blockSize(16, 16, 1);
 	dim3 numBlocks((screen_width  + blockSize.x - 1) / blockSize.x,
 	               (dispatch_h   + blockSize.y - 1) / blockSize.y, 1);
-
-	auto buffer     = rt->GetVoxelBuffer();
-	auto brickPool  = rt->GetBrickPool();
-	auto distField  = rt->GetDistanceField();
-	int  factor     = rt->GetFactor();
 	hFrameInfo.FrameNumber++;
 
-	screenDispatchFast<<<numBlocks, blockSize>>>(
-		origin, camera_fwd, camera_up, camera_right,
-		d_screen_texture, buffer, brickPool, distField, factor);
+	screenDispatchCascades<<<numBlocks, blockSize>>>(
+		camera_fwd, camera_up, camera_right, d_screen_texture, static_cast<float>(camera_world_y));
+}
+
+void Graphics::SetDebugView(int mode)
+{
+	GetGlobalRegistry().set("g_debugView", mode);
 }
 
 void Graphics::SetEnvironment(const Environment& env_v)
