@@ -26,7 +26,7 @@ constexpr int kHalf[3] = {kHalfX, kHalfY, kHalfZ};
 constexpr std::chrono::milliseconds kDFCoalesce{150};
 
 // A cascade is rescanned once the camera moved this fraction of its super-chunk size.
-constexpr double kRescanFraction = 1.0 / 32.0;
+constexpr double kRescanFraction = 1.0 / 8.0;
 
 } // namespace
 
@@ -56,6 +56,8 @@ ChunkStreamingManager::~ChunkStreamingManager() {
     if (df_thread_.joinable()) df_thread_.join();
 
     cudaDeviceSynchronize();
+    if (pinned_copies_done_) cudaEventDestroy(pinned_copies_done_);
+    if (pin_staging_) cudaFreeHost(pin_staging_);
     if (d_pool_) { cudaFree(d_pool_); d_pool_ = nullptr; }
     for (Cascade& c : cascades_) FreeCascade(c);
 }
@@ -71,6 +73,9 @@ void ChunkStreamingManager::FreeCascade(Cascade& c) {
     if (c.pin_lr_bits)    cudaFreeHost(c.pin_lr_bits);
     if (c.pin_sc_lod)     cudaFreeHost(c.pin_sc_lod);
     if (c.pin_sc_dist)    cudaFreeHost(c.pin_sc_dist);
+    if (c.d_col_top)      cudaFree(c.d_col_top);
+    if (c.pin_col_top)    cudaFreeHost(c.pin_col_top);
+    c.d_col_top = nullptr; c.pin_col_top = nullptr;
     c.d_cell_index = nullptr; c.d_sc_lod = nullptr; c.d_sc_dist = nullptr; c.d_dist_field = nullptr; c.d_lowres_bits = nullptr;
     c.pin_cell_index = nullptr; c.pin_dist_field = nullptr; c.pin_lr_bits = nullptr; c.pin_sc_lod = nullptr; c.pin_sc_dist = nullptr;
 }
@@ -93,6 +98,9 @@ bool ChunkStreamingManager::AllocateCascade(Cascade& c) {
     ok = ok && cudaMallocHost(reinterpret_cast<void**>(&c.pin_lr_bits),    lr_bits_bytes) == cudaSuccess;
     ok = ok && cudaMallocHost(reinterpret_cast<void**>(&c.pin_sc_lod),     SC_TOTAL) == cudaSuccess;
     ok = ok && cudaMallocHost(reinterpret_cast<void**>(&c.pin_sc_dist),    SC_TOTAL) == cudaSuccess;
+    const size_t col_bytes = static_cast<size_t>(WORLD_SC_X) * WORLD_SC_Z * sizeof(int32_t);
+    ok = ok && cudaMalloc(reinterpret_cast<void**>(&c.d_col_top), col_bytes) == cudaSuccess;
+    ok = ok && cudaMallocHost(reinterpret_cast<void**>(&c.pin_col_top), col_bytes) == cudaSuccess;
     if (!ok) {
         cudaGetLastError();
         FreeCascade(c);
@@ -110,10 +118,14 @@ bool ChunkStreamingManager::AllocateCascade(Cascade& c) {
     std::memset(c.pin_lr_bits,    0x00, lr_bits_bytes);
     std::memset(c.pin_sc_lod,     0x00, SC_TOTAL);
     std::memset(c.pin_sc_dist,    SC_NOT_RESIDENT, SC_TOTAL);
+    // No column can be skipped until the tops are built (0x7F7F7F7F is above any content).
+    cudaMemset(c.d_col_top, 0x7F, col_bytes);
+    std::memset(c.pin_col_top, 0x7F, col_bytes);
 
     c.occupancy.assign(LR_TOTAL, 0u);
     c.sc_loaded.assign(SC_TOTAL, 0u);
     c.sc_nonempty.assign(SC_TOTAL, 0u);
+    c.sc_top.assign(SC_TOTAL, INT32_MIN);
     c.sc_dirty.assign(SC_TOTAL, 0u);
     c.slots.assign(SC_TOTAL, Slot{});
     return true;
@@ -163,9 +175,53 @@ void ChunkStreamingManager::BuildSuperChunkDistance(const Cascade& c, uint8_t* o
         if (!c.sc_loaded[t]) out[t] |= SC_NOT_RESIDENT;
 }
 
+// Column tops for the tracer's 2.5D skip, coarsest cascade first: a super-chunk without data inherits
+// the bound of the coarser cascade at that place (a ray there falls back to it), the coarsest one
+// uses the generator's content ceiling.  Only cascades whose chunks or window changed are rebuilt,
+// plus the finer ones below them (they inherit from it).  A loaded slot always holds a chunk of the
+// current window (others are evicted when the window moves), so sc_loaded / sc_top are enough.
+void ChunkStreamingManager::RebuildColumnTops() {
+    bool coarserChanged = false;
+    for (int k = static_cast<int>(cascades_.size()) - 1; k >= 0; --k) {
+        Cascade& c = cascades_[k];
+        if (!c.col_tops_dirty && !coarserChanged) continue;
+        c.col_tops_dirty = false;
+        coarserChanged = true;
+        const Cascade* coarse = k + 1 < static_cast<int>(cascades_.size()) ? &cascades_[k + 1] : nullptr;
+        const double cellSize = static_cast<double>(STREAM_BRICK_DIM) * c.scale;
+        const int32_t ceiling = static_cast<int32_t>(std::ceil(Terrain::ContentMaxY(c.index) / cellSize)) + 1;
+        auto wrapAxis = [](int64_t v, int64_t n) { const int64_t r = v % n; return static_cast<uint32_t>(r < 0 ? r + n : r); };
+        int32_t contentTop = INT32_MIN;
+        for (int iz = 0; iz < kWindow[2]; ++iz) {
+            const int64_t kz = c.floor_[2] + iz;
+            const uint32_t pz = wrapAxis(kz, WORLD_SC_Z);
+            for (int ix = 0; ix < kWindow[0]; ++ix) {
+                const int64_t kx = c.floor_[0] + ix;
+                const uint32_t px = wrapAxis(kx, WORLD_SC_X);
+                // Bound of the coarser cascade where this column has no data (computed once).
+                int32_t fallbackTop = ceiling;
+                if (coarse && coarse->window_valid) {
+                    const uint32_t cpx = wrapAxis(((kx - kHalfX) >> 1) + kHalfX, WORLD_SC_X);
+                    const uint32_t cpz = wrapAxis(((kz - kHalfZ) >> 1) + kHalfZ, WORLD_SC_Z);
+                    const int32_t ct = coarse->pin_col_top[cpx + cpz * WORLD_SC_X];
+                    fallbackTop = ct == INT32_MIN ? INT32_MIN : (ct >= INT32_MAX / 2 ? ceiling : ct * 2);
+                }
+                int32_t top = INT32_MIN;
+                for (int iy = 0; iy < kWindow[1]; ++iy) {
+                    const uint32_t phys = px + wrapAxis(c.floor_[1] + iy, WORLD_SC_Y) * WORLD_SC_X + pz * WORLD_SC_X * WORLD_SC_Y;
+                    top = std::max(top, c.sc_loaded[phys] ? c.sc_top[phys] : fallbackTop);
+                }
+                c.pin_col_top[px + pz * WORLD_SC_X] = top;
+                contentTop = std::max(contentTop, top);
+            }
+        }
+        c.content_top = contentTop;
+        cudaMemcpyAsync(c.d_col_top, c.pin_col_top, static_cast<size_t>(WORLD_SC_X) * WORLD_SC_Z * sizeof(int32_t),
+                        cudaMemcpyHostToDevice, 0);
+    }
+}
 // ============================================================
-void ChunkStreamingManager::Init(uint32_t cascade_count) {
-    cascade_count = std::max(1u, std::min(cascade_count, MAX_CASCADES));
+void ChunkStreamingManager::Init(uint32_t cascade_count) {    cascade_count = std::max(1u, std::min(cascade_count, MAX_CASCADES));
     lr_words_ = (LR_TOTAL + 31u) / 32u;
 
     // Cascades first (they are required); a GPU that is short on memory gets fewer of them.
@@ -204,6 +260,11 @@ void ChunkStreamingManager::Init(uint32_t cascade_count) {
         }
     }
     free_ranges_.push_back({0u, pool_words_});
+    cudaEventCreateWithFlags(&pinned_copies_done_, cudaEventDisableTiming);
+    if (cudaMallocHost(reinterpret_cast<void**>(&pin_staging_), static_cast<size_t>(STAGING_WORDS) * sizeof(uint32_t)) != cudaSuccess) {
+        cudaGetLastError();
+        pin_staging_ = nullptr;   // fall back to synchronous pool copies
+    }
     cascade_count = allocated;
 
     // Worker threads: leave cores for render thread + DF thread
@@ -392,8 +453,12 @@ float ChunkStreamingManager::ChunkPriority(const ChunkKey& key, float distance, 
 // ============================================================
 void ChunkStreamingManager::WaitForPinnedCopies() {
     if (!pinned_copy_pending_) return;
-    cudaStreamSynchronize(0);
+    // Only the copies out of the pinned buffers must be done before they are rewritten: waiting on
+    // an event recorded right after them (not on the whole stream) lets the CPU work of the next frame
+    // overlap the render kernel that follows the copies.
+    cudaEventSynchronize(pinned_copies_done_);
     pinned_copy_pending_ = false;
+    staging_used_ = 0;
 }
 
 void ChunkStreamingManager::InvalidateDistanceField(Cascade& c) {
@@ -510,6 +575,9 @@ void ChunkStreamingManager::UpdateCamera(double cam_x, double cam_y, double cam_
         if (!changed) continue;
         for (int a = 0; a < 3; ++a) c.floor_[a] = f[a];
         c.window_valid = true;
+        c.col_tops_dirty = true;
+        col_tops_dirty_ = true;
+        c.scanned = false;   // new chunks entered the window: look at them now
         for (uint32_t phys = 0; phys < SC_TOTAL; ++phys) {
             Slot& s = c.slots[phys];
             if (s.loaded && !IsWithinStreamBounds(s.key)) EvictSlot(c, phys);
@@ -730,8 +798,12 @@ CascadeTable ChunkStreamingManager::BuildCascadeTable(double cam_x, double cam_y
         v.dist = c.d_dist_field;
         v.sc_dist = c.d_sc_dist;
         v.sc_lod = c.d_sc_lod;
+        v.col_top = c.d_col_top;
         v.scale = static_cast<float>(c.scale);
-        v.y_max_rel = static_cast<float>(Terrain::ContentMaxY(c.index) - cam_y);
+        // Highest content of this cascade (column tops, which include what its fallbacks can reach).
+        const double cellSize = static_cast<double>(STREAM_BRICK_DIM) * c.scale;
+        const double top = c.content_top == INT32_MIN ? -1e30 : static_cast<double>(c.content_top) * cellSize;
+        v.y_max_rel = static_cast<float>(std::min(Terrain::ContentMaxY(c.index), top) - cam_y);
 
         int offset[3];
         float origin[3];
@@ -743,7 +815,9 @@ CascadeTable ChunkStreamingManager::BuildCascadeTable(double cam_x, double cam_y
             origin[a] = static_cast<float>(within / c.scale + kHalf[a] * static_cast<double>(SC_VOXEL_DIM));
             const int64_t w = kWindow[a];
             offset[a] = static_cast<int>(((f % w) + w) % w) * static_cast<int>(SC_BRICK_DIM);
+            v.grid_base[a] = static_cast<long long>((f - kHalf[a]) * static_cast<int64_t>(SC_VOXEL_DIM));
         }
+        v.cell_base_y = static_cast<int>(v.grid_base[1] / static_cast<long long>(STREAM_BRICK_DIM));
         v.cell_offset = make_int3(offset[0], offset[1], offset[2]);
         v.origin = make_float3(origin[0], origin[1], origin[2]);
     }
@@ -969,9 +1043,21 @@ void ChunkStreamingManager::IntegrateResult(ChunkBuildResult& result) {
             s->key = key;
             return;
         }
+        // Async copies from the pinned staging buffer, on the render stream: they run after the frame
+        // that may still be reading the old contents of these ranges and before the next one.  A
+        // synchronous copy would block the CPU until the in-flight render kernel finished.
+        const bool staged = pin_staging_ && staging_used_ + word_count <= STAGING_WORDS;
+        const uint32_t* src = d.words.data();
+        if (staged) {
+            std::memcpy(pin_staging_ + staging_used_, d.words.data(), static_cast<size_t>(word_count) * sizeof(uint32_t));
+            src = pin_staging_ + staging_used_;
+            staging_used_ += word_count;
+        }
         for (size_t i = 0; i < blocks.size(); ++i) {
-            cudaMemcpy(d_pool_ + blocks[i].start, d.words.data() + i * bricks_per_block * record,
-                       static_cast<size_t>(blocks[i].length) * sizeof(uint32_t), cudaMemcpyHostToDevice);
+            const size_t bytes = static_cast<size_t>(blocks[i].length) * sizeof(uint32_t);
+            const uint32_t* from = src + i * bricks_per_block * record;
+            if (staged) cudaMemcpyAsync(d_pool_ + blocks[i].start, from, bytes, cudaMemcpyHostToDevice, 0);
+            else        cudaMemcpy(d_pool_ + blocks[i].start, from, bytes, cudaMemcpyHostToDevice);
         }
     }
 
@@ -1006,6 +1092,16 @@ void ChunkStreamingManager::IntegrateResult(ChunkBuildResult& result) {
         }
         c.sc_loaded[phys] = 1u;
     }
+    int32_t topCell = INT32_MIN;
+    for (int lby = static_cast<int>(SC_BRICK_DIM) - 1; lby >= 0 && topCell == INT32_MIN; --lby)
+        for (uint32_t i = 0; i < SC_BRICK_DIM * SC_BRICK_DIM; ++i)
+            if (d.cell[(i % SC_BRICK_DIM) + lby * SC_BRICK_DIM + (i / SC_BRICK_DIM) * SC_BRICK_DIM * SC_BRICK_DIM] != Terrain::CELL_EMPTY) {
+                topCell = static_cast<int32_t>((static_cast<int64_t>(key.y) - kHalfY) * SC_BRICK_DIM + lby + 1);
+                break;
+            }
+    c.sc_top[phys] = topCell;
+    c.col_tops_dirty = true;
+    col_tops_dirty_ = true;
     const uint8_t nonempty = (d.data_bricks + d.solid_bricks) > 0 ? 1u : 0u;
     // The super-chunk distance only depends on which chunks are loaded / non-empty.
     if (!was_loaded || c.sc_nonempty[phys] != nonempty) c.sc_dist_dirty = true;
@@ -1057,6 +1153,8 @@ void ChunkStreamingManager::EvictSlot(Cascade& c, uint32_t phys) {
     c.sc_dist_dirty = true;
 
     s.loaded = false;
+    c.col_tops_dirty = true;
+    col_tops_dirty_ = true;
     s.data_bricks = 0;
     s.solid_bricks = 0;
 
@@ -1071,7 +1169,12 @@ void ChunkStreamingManager::EvictSlot(Cascade& c, uint32_t phys) {
 // render kernel shares, so the tracer never sees a half-applied update.
 // ============================================================
 void ChunkStreamingManager::UploadGPUState() {
-    bool any = false;
+    bool any = staging_used_ > 0;   // pool copies out of the staging buffer were issued
+    if (col_tops_dirty_) {
+        RebuildColumnTops();
+        col_tops_dirty_ = false;
+        any = true;
+    }
     for (Cascade& c : cascades_) {
         {
             std::lock_guard<std::mutex> lk(df_mutex_);
@@ -1121,7 +1224,10 @@ void ChunkStreamingManager::UploadGPUState() {
             any = true;
         }
     }
-    if (any) pinned_copy_pending_ = true;
+    if (any) {
+        cudaEventRecord(pinned_copies_done_, 0);
+        pinned_copy_pending_ = true;
+    }
 }
 
 // ============================================================

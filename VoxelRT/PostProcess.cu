@@ -133,6 +133,23 @@ namespace
 		o.a = src[y * w + x].a;
 		dst[y * w + x] = o;
 	}
+
+	__global__ void presentKernel(const BGRA8888* src, cudaSurfaceObject_t dst, int w, int h)
+	{
+		const int x = blockIdx.x * blockDim.x + threadIdx.x;
+		const int y = blockIdx.y * blockDim.y + threadIdx.y;
+		if (x >= w || y >= h) return;
+		const BGRA8888 c = src[y * w + x];
+		surf2Dwrite(make_uchar4(c.r, c.g, c.b, 255), dst, x * (int)sizeof(uchar4), y);
+	}
+}
+
+void GPUDDA::Graphics::PresentToSurface(const void* bgra, cudaSurfaceObject_t surface, uint32_t width, uint32_t height,
+	cudaStream_t stream)
+{
+	const dim3 block(32, 8, 1);
+	const dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y, 1);
+	presentKernel<<<grid, block, 0, stream>>>(static_cast<const BGRA8888*>(bgra), surface, (int)width, (int)height);
 }
 
 void FXAAPass::Apply(const void* src, void* dst, uint32_t width, uint32_t height, cudaStream_t stream)

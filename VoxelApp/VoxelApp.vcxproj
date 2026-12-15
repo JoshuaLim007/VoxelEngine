@@ -124,6 +124,8 @@
     <CudaCompile>
       <FastMath>true</FastMath>
       <GenerateRelocatableDeviceCode>true</GenerateRelocatableDeviceCode>
+      <CodeGeneration>compute_52,sm_52;compute_86,sm_86</CodeGeneration>
+      <AdditionalOptions>-Xptxas --device-function-maxrregcount=80 -maxrregcount=80 %(AdditionalOptions)</AdditionalOptions>
       <ExtensibleWholeProgramCompilation>false</ExtensibleWholeProgramCompilation>
       <Include>$(ProjectDir)..\VoxelRT\;$(ProjectDir)..\SDLRenderer\;$(ProjectDir)..\CommonLib\;%(Include)</Include>
     </CudaCompile>
@@ -153,6 +155,8 @@
     <CudaCompile>
       <FastMath>true</FastMath>
       <GenerateRelocatableDeviceCode>true</GenerateRelocatableDeviceCode>
+      <CodeGeneration>compute_52,sm_52;compute_86,sm_86</CodeGeneration>
+      <AdditionalOptions>-Xptxas --device-function-maxrregcount=80 -maxrregcount=80 %(AdditionalOptions)</AdditionalOptions>
       <ExtensibleWholeProgramCompilation>false</ExtensibleWholeProgramCompilation>
       <Include>$(ProjectDir)..\VoxelRT\;$(ProjectDir)..\SDLRenderer\;$(ProjectDir)..\CommonLib\;%(Include)</Include>
     </CudaCompile>

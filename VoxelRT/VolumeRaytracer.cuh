@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 #ifndef VOLUME_RAYTRACER_CUH
 #define VOLUME_RAYTRACER_CUH
 
@@ -288,6 +288,14 @@ namespace GPUDDA {
 		float3 origin;
 		float  scale;               // world units per grid unit (2^cascade)
 		float  y_max_rel;           // highest world y with content in this cascade, relative to the camera
+		// Absolute world position of grid unit (0,0,0), in grid units (exact integers): grid point g is
+		// world (grid_base + g) * scale.  Gives voxels a stable integer identity as the window slides.
+		long long grid_base[3];
+		// Column tops for the tracer's 2.5D skip: per physical super-chunk column (WORLD_SC_X x WORLD_SC_Z,
+		// x fastest) the world cell row just above the highest content a ray can meet there (occupied
+		// cells, or for super-chunks without data whatever the coarser cascades hold), INT_MIN if none.
+		const int* col_top;
+		int cell_base_y;            // world cell row of window cell row 0
 	};
 
 	struct CascadeTable {
@@ -359,10 +367,51 @@ namespace GPUDDA {
 
 	// Camera-relative trace through all cascades (finest first); positions are in world units.
 	// Where a cascade has no data yet (streaming), coarser cascades are used instead of air;
-	// out_cascade is the cascade that was actually hit.
+	// out_cascade is the cascade that was actually hit.  solidHandOverIsHit (camera rays): a ray handed to
+	// the next cascade inside its solid ground hits the LOD step there instead of passing through.
 	__device__ bool RaytraceWorld(const CascadeTable& table, int startCascade, float3 originRel, float3 dir,
 		int maxStepsPerCascade, int& out_steps, float3& out_normal, float3& out_posRel,
-		int* out_lod = nullptr, int* out_cascade = nullptr);
+		int* out_lod = nullptr, int* out_cascade = nullptr, bool solidHandOverIsHit = false);
+
+	// Whether the voxel containing `u` (cascade grid units, 1 unit = LOD0 voxel of that cascade) is solid.
+	// Anything outside the resident window or in a super-chunk without data counts as empty.
+	__device__ bool VoxelSolidAt(const CascadeTable& table, int cascade, float3 u);
+
+	// Per-voxel surface data of a hit; every point on any face of the voxel yields the same values.
+	// VoxelCentre: the voxel centre relative to the camera (world units) and in the cascade's grid
+	// units, and its edge length (world units).  `faceNormal` is the outward geometric face normal of
+	// the hit; `lod` the hit's chunk LOD.
+	__device__ void VoxelCentre(const CascadeTable& table, int cascade, int lod, float3 hitRel,
+		float3 faceNormal, float3& centerRel, float3& gridCentre, float& voxelSize);
+
+	// Smoothed occupancy gradient around a voxel (5x5x5 neighbourhood, point-symmetric pairs; samples
+	// in a chunk of another LOD or without data are replaced by flat ground at the voxel's height).  Low bits: 0 when it is
+	// degenerate (no usable direction; the caller then falls back to the face normal), 1 when it is
+	// final, 2 when part of the neighbourhood had no data yet (valid now, but should not be cached).
+	// Bit 4: some samples were replaced (the voxel is next to a chunk border with a LOD or data seam).
+	__device__ int VoxelNormal(const CascadeTable& table, int cascade, int lod, float3 gridCentre, float3& normal);
+
+	// Opt-in trace counters (Graphics::SetTraceStats).  Counts only: while enabled the atomics slow the
+	// kernel down, so frame times of a stats run are not representative.
+	enum TraceStat {
+		STAT_PRIMARY_RAYS, STAT_PRIMARY_STEPS,          // camera rays and all their steps (incl. fallback)
+		STAT_OUTER_STEPS, STAT_INNER_STEPS,             // cell steps / voxel steps inside bricks (all rays)
+		STAT_DF_SKIPPED,                                // cells skipped by the distance fields (all rays)
+		STAT_COLUMN_SKIPS,                              // 2.5D column-top skips (all rays)
+		STAT_FALLBACK_TRACES, STAT_FALLBACK_STEPS,      // segments traced through a coarser cascade
+		STAT_SHADOW_RAYS, STAT_SHADOW_STEPS,
+		STAT_CACHE_MISSES,                              // voxels whose normal + shadow were computed
+		STAT_COUNT
+	};
+	constexpr int TRACE_STAT_STRIPES = 64;
+	extern __device__ unsigned long long g_traceStats[TRACE_STAT_STRIPES * STAT_COUNT];
+	extern __device__ int g_traceStatsOn;
+	__device__ __forceinline__ void TraceStatAdd(int stat, long long v)
+	{
+		if (!g_traceStatsOn || v == 0) return;
+		const int stripe = (int)((blockIdx.x * 7u + blockIdx.y * 13u + threadIdx.y) % TRACE_STAT_STRIPES);
+		atomicAdd(&g_traceStats[stripe * STAT_COUNT + stat], (unsigned long long)v);
+	}
 
 	class VoxelRaytracer3D {
 	private:

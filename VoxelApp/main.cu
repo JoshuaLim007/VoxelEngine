@@ -17,24 +17,32 @@
 #include <sstream>
 #include <string>
 #include "Logger.h"
+#include <vector>
+#include <cuda_gl_interop.h>
 
 constexpr uint32_t width = 1920;
 constexpr uint32_t height = 1080;
 constexpr float kFovDegrees = 90.0f;
+// Default start: this high above the ground, in metres (clears the up to 8 m surface overhangs).
+constexpr double kStartClearanceMetres = 12.0;
 
 // Command line (all optional):
 //   --capture <file.bmp>   render until streaming settles, save a screenshot and exit
 //   --capture-seconds s    (capture) save after s seconds instead of waiting for streaming to settle
 //   --capture-at-fly-end   (capture) save in the last frame of the --fly-to flight (streaming still busy)
 //   --fly-after-settle     (capture) start the flight only once the world at the start position has loaded
-//   --pos x y z            start position (world units)
+//   --pos x y z            start position (world units; WORLD_SCALE = 10 units per metre)
 //   --fly-to x y z         (capture) fly in a straight line there first, over --fly-frames frames
 //   --yaw deg --pitch deg  start orientation
-//   --lod-debug            tint voxels by LOD level
+//   --lod-debug            tint voxels by LOD level (F1 toggles it at runtime)
+//   --debug-view m         0 shaded, 1 LOD tint, 2 primary-step heatmap, 3 shading-work heatmap, 4 normals
+//                          (F3 cycles them at runtime)
+//   --stats                (capture) count trace steps / shadow rays / cache misses per phase (slows rendering)
+//   --settle-frames n      (capture) frames to wait once streaming is idle before saving (default 40)
 //   --no-fxaa              disable the FXAA post-process pass (F2 toggles it at runtime)
 //   --lod-threshold px     max on-screen voxel size used to pick the LOD (default 1.5)
 //   --lod-hysteresis l     LOD slack before a chunk is rebuilt (default 0.25)
-//   --cascades n           number of nested LOD cascades (1..10, default 10; reach 4096 * 2^(n-1))
+//   --cascades n           number of nested LOD cascades (1..10, default 10; reach 4096 * 2^(n-1) units = 210 km at 10)
 struct Options
 {
     std::string capturePath;
@@ -50,6 +58,9 @@ struct Options
     float pitchDeg = 0.0f;
     bool lodDebug = false;
     bool fxaa = true;
+    int debugView = -1;
+    bool stats = false;
+    int settleFrames = 40;
     float lodThreshold = 1.5f;
     float lodHysteresis = 0.25f;
     uint32_t cascades = GPUDDA::MAX_CASCADES;
@@ -85,11 +96,27 @@ static Options ParseOptions(int argc, char **argv)
         else if (a == "--pitch" && next(1)) o.pitchDeg = static_cast<float>(std::atof(argv[++i]));
         else if (a == "--lod-debug") o.lodDebug = true;
         else if (a == "--no-fxaa") o.fxaa = false;
+        else if (a == "--settle-frames" && next(1)) o.settleFrames = std::max(1, std::atoi(argv[++i]));
+        else if (a == "--debug-view" && next(1)) o.debugView = std::atoi(argv[++i]);
+        else if (a == "--stats") o.stats = true;
         else if (a == "--lod-threshold" && next(1)) o.lodThreshold = static_cast<float>(std::atof(argv[++i]));
         else if (a == "--lod-hysteresis" && next(1)) o.lodHysteresis = static_cast<float>(std::atof(argv[++i]));
         else if (a == "--cascades" && next(1)) o.cascades = static_cast<uint32_t>(std::max(1, std::atoi(argv[++i])));
     }
     return o;
+}
+
+// "n=.. p50=.. p99=.. max=.. ms, k over 6.94 ms (144 fps)" for frame times in seconds.
+static std::string FrameStats(std::vector<double> t)
+{
+    std::ostringstream s;
+    if (t.empty()) return "n=0";
+    std::sort(t.begin(), t.end());
+    auto pct = [&](double p) { return t[std::min(t.size() - 1, static_cast<size_t>(p * (t.size() - 1) + 0.5))] * 1000.0; };
+    const size_t over = t.end() - std::upper_bound(t.begin(), t.end(), 1.0 / 144.0);
+    s << "n=" << t.size() << " p50=" << pct(0.5) << " p99=" << pct(0.99) << " max=" << t.back() * 1000.0
+      << " ms, " << over << " over 6.94 ms (144 fps)";
+    return s.str();
 }
 
 int main(int argc, char **argv)
@@ -124,7 +151,7 @@ int main(int argc, char **argv)
     if (opts.hasPos)
         cam_pos = {opts.pos[0], opts.pos[1], opts.pos[2]};
     else
-        cam_pos.y = GPUDDA::Terrain::SurfaceHeight(0.0, 0.0) + 40.0;
+        cam_pos.y = GPUDDA::Terrain::SurfaceHeight(0.0, 0.0) + kStartClearanceMetres * GPUDDA::Terrain::WORLD_SCALE;
     float3 cam_up      = {0, 1, 0};
     float3 cam_right   = {1, 0, 0};
     float3 cam_forward = {0, 0, 1};
@@ -141,7 +168,9 @@ int main(int argc, char **argv)
     env.AmbientColor = {0.9f, 0.95f, 1.1f};
     GPUDDA::Graphics::SetEnvironment(env);
     GPUDDA::Graphics::SetFOV(kFovDegrees);
-    GPUDDA::Graphics::SetDebugView(opts.lodDebug ? 1 : 0);
+    int debugView = opts.debugView >= 0 ? opts.debugView : (opts.lodDebug ? 1 : 0);
+    GPUDDA::Graphics::SetDebugView(debugView);
+    GPUDDA::Graphics::SetTraceStats(opts.stats && captureMode);
     auto orthoWindowSize = make_float2(10, 10);
     GPUDDA::Graphics::SetOrthoWindowSize(orthoWindowSize);
 
@@ -165,10 +194,30 @@ int main(int argc, char **argv)
     double maxUpdateMs = 0.0, maxFlushMs = 0.0, maxRenderMs = 0.0, maxKernelMs = 0.0, settledKernelMs = 0.0;
     double sumUpdateMs = 0.0, sumFlushMs = 0.0;
     int timedFrames = 0;
-    cudaEvent_t evStart, evStop;
-    cudaEventCreate(&evStart);
-    cudaEventCreate(&evStop);
+    // Kernel timing: the events of frame N are read in frame N + 1, when they have completed.
+    cudaEvent_t evStart[2], evStop[2];
+    for (int i = 0; i < 2; ++i) { cudaEventCreate(&evStart[i]); cudaEventCreate(&evStop[i]); }
+    int evFrame = 0;
+
+    // The window's OpenGL texture, written by CUDA every frame.
+    cudaGraphicsResource *presentResource = nullptr;
+    if (cudaGraphicsGLRegisterImage(&presentResource, renderer.GetTexture(), GL_TEXTURE_2D,
+                                    cudaGraphicsRegisterFlagsSurfaceLoadStore | cudaGraphicsRegisterFlagsWriteDiscard) != cudaSuccess)
+    {
+        std::cerr << "Could not register the OpenGL texture with CUDA\n";
+        return 1;
+    }
     int slowFrames = 0;
+    // Capture statistics per phase: frame times, CPU / GPU split and (with --stats) trace counters.
+    struct Phase {
+        const char* name;
+        std::vector<double> times;   // frame times (s)
+        double update = 0, flush = 0, kernel = 0;
+        unsigned long long trace[GPUDDA::STAT_COUNT] = {};
+        void Clear() { times.clear(); update = flush = kernel = 0; std::fill(std::begin(trace), std::end(trace), 0ull); }
+    };
+    Phase phases[3] = {{"settled"}, {"loading"}, {"flight"}};
+    double lastKernelMs = 0.0;
     bool reached50 = false, reached90 = false;
     double t50 = 0.0, t90 = 0.0;
     auto secondsSinceStart = [&]() {
@@ -221,10 +270,17 @@ int main(int argc, char **argv)
         }
         keyboard.update();
 
+        if (keyboard.down(SDL_SCANCODE_F3))
+        {
+            debugView = (debugView + 1) % GPUDDA::Graphics::DEBUG_VIEW_COUNT;
+            lodDebugView = debugView == 1;
+            GPUDDA::Graphics::SetDebugView(debugView);
+        }
         if (keyboard.down(SDL_SCANCODE_F1))
         {
             lodDebugView = !lodDebugView;
-            GPUDDA::Graphics::SetDebugView(lodDebugView ? 1 : 0);
+            debugView = lodDebugView ? 1 : 0;
+            GPUDDA::Graphics::SetDebugView(debugView);
         }
 
         if (keyboard.down(SDL_SCANCODE_F2)) fxaaPass->enabled = !fxaaPass->enabled;
@@ -295,20 +351,35 @@ int main(int argc, char **argv)
         streamingMgr.FlushUploads();
         const auto t2 = tick();
         const GPUDDA::CascadeTable table = streamingMgr.BuildCascadeTable(cam_pos.x, cam_pos.y, cam_pos.z);
-        cudaEventRecord(evStart, 0);
-        GPUDDA::Graphics::RenderScreenCascades(table, width, height, d_pixels, cam_pos.y, cam_forward, cam_up, cam_right);
-        cudaEventRecord(evStop, 0);
+        const int ev = evFrame & 1;
+        cudaEventRecord(evStart[ev], 0);
+        GPUDDA::Graphics::RenderScreenCascades(table, width, height, d_pixels, make_double3(cam_pos.x, cam_pos.y, cam_pos.z), cam_forward, cam_up, cam_right);
+        cudaEventRecord(evStop[ev], 0);
         const void *d_final = postProcessor.Run(d_pixels, width, height);
-        const int rowBytes = static_cast<int>(width * sizeof(PixelData));
-        const int dstPitch = data.pitch > 0 ? data.pitch : rowBytes;
-        cudaMemcpy2D(data.pixels, dstPitch, d_final, rowBytes, rowBytes, height, cudaMemcpyDeviceToHost);
+        // Present: write the final image into the window's OpenGL texture (stays on the GPU).
+        {
+            cudaGraphicsMapResources(1, &presentResource, 0);
+            cudaArray_t array = nullptr;
+            cudaGraphicsSubResourceGetMappedArray(&array, presentResource, 0, 0);
+            cudaResourceDesc desc{};
+            desc.resType = cudaResourceTypeArray;
+            desc.res.array.array = array;
+            cudaSurfaceObject_t surface = 0;
+            cudaCreateSurfaceObject(&surface, &desc);
+            GPUDDA::Graphics::PresentToSurface(d_final, surface, width, height);
+            cudaDestroySurfaceObject(surface);
+            cudaGraphicsUnmapResources(1, &presentResource, 0);
+        }
         const auto t3 = tick();
+        if (evFrame > 0)
         {
             float kernelMs = 0.0f;
-            cudaEventElapsedTime(&kernelMs, evStart, evStop);
+            if (cudaEventElapsedTime(&kernelMs, evStart[ev ^ 1], evStop[ev ^ 1]) != cudaSuccess) kernelMs = 0.0f;
+            lastKernelMs = kernelMs;
             maxKernelMs = std::max(maxKernelMs, static_cast<double>(kernelMs));
             if (settledFrames > 0) settledKernelMs += kernelMs; else settledKernelMs = 0.0;
         }
+        ++evFrame;
         maxUpdateMs = std::max(maxUpdateMs, ms(t0, t1));
         sumUpdateMs += ms(t0, t1);
         sumFlushMs += ms(t1, t2);
@@ -338,15 +409,37 @@ int main(int argc, char **argv)
             const bool flyDone = !opts.hasFly || (flyBegun && flyFrame >= opts.flyFrames);
             const bool flying = opts.hasFly && !preFly && !flyDone;
             settledFrames = (!flying && st.in_flight == 0 && st.queued == 0 && st.starved == 0 && st.distance_field_valid) ? settledFrames + 1 : 0;
-            if (preFly && settledFrames > 40) { flyBegun = true; settledFrames = 0; }
+            if (preFly && settledFrames > opts.settleFrames) { flyBegun = true; settledFrames = 0; }
             if (settledFrames > 0) settledFrameTime += data.deltaTime; else settledFrameTime = 0.0;
+            // Only the final settled streak counts as "settled".
+            if (settledFrames == 1) phases[0].Clear();
+            Phase* phase = flying ? &phases[2] : (settledFrames > 0 ? &phases[0] : (captureFrames > 5 ? &phases[1] : nullptr));
+            if (phase)
+            {
+                phase->times.push_back(data.deltaTime);
+                phase->update += ms(t0, t1);
+                phase->flush += ms(t1, t2);
+                phase->kernel += lastKernelMs;
+            }
+            { static std::ofstream fk(opts.capturePath + ".k.txt"); fk << captureFrames << " " << lastKernelMs << " " << st.loaded << " " << ms(t0, t1) << " " << ms(t1, t2) << "\n"; } // TMPFRAMES
+            if (opts.stats)
+            {
+                unsigned long long tr[GPUDDA::STAT_COUNT];
+                GPUDDA::Graphics::ReadTraceStats(tr);
+                GPUDDA::Graphics::ResetTraceStats();
+                if (phase) for (int s = 0; s < GPUDDA::STAT_COUNT; ++s) phase->trace[s] += tr[s];
+                { static std::ofstream fd(opts.capturePath + ".frames.txt"); const double r = (double)std::max(tr[GPUDDA::STAT_PRIMARY_RAYS], 1ull); fd << captureFrames << " k=" << lastKernelMs << " steps=" << tr[GPUDDA::STAT_PRIMARY_STEPS] / r << " outer=" << tr[GPUDDA::STAT_OUTER_STEPS] / r << " fb=" << tr[GPUDDA::STAT_FALLBACK_STEPS] / r << " miss=" << tr[GPUDDA::STAT_CACHE_MISSES] / r << " shsteps=" << tr[GPUDDA::STAT_SHADOW_STEPS] / r << " df=" << st.distance_field_valid << " loaded=" << st.loaded << "\n"; } // TMPFRAMES
+            }
             if (captureFrames > 5) { maxFrameTime = std::max(maxFrameTime, data.deltaTime); if (data.deltaTime > 0.05) ++slowFrames; }
             // Wait for the streamer to go idle (and the distance field to catch up), then save.
-            if ((flyDone && settledFrames > 40) || captureFrames > 12000 || (opts.captureSeconds > 0.0 && secondsSinceStart() >= opts.captureSeconds) ||
+            if ((flyDone && settledFrames > opts.settleFrames) || captureFrames > 12000 || (opts.captureSeconds > 0.0 && secondsSinceStart() >= opts.captureSeconds) ||
                 (opts.captureAtFlyEnd && opts.hasFly && flyDone))
             {
-                SDL_Surface *surf = SDL_CreateRGBSurfaceFrom(data.pixels, width, height, 32, dstPitch,
-                    0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000);
+                // The frame lives on the GPU; read it back only to save it.
+                std::vector<PixelData> pixels(static_cast<size_t>(width) * height);
+                cudaMemcpy(pixels.data(), d_final, pixels.size() * sizeof(PixelData), cudaMemcpyDeviceToHost);
+                SDL_Surface *surf = SDL_CreateRGBSurfaceFrom(pixels.data(), width, height, 32,
+                    static_cast<int>(width * sizeof(PixelData)), 0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000);
                 SDL_SaveBMP(surf, opts.capturePath.c_str());
                 SDL_FreeSurface(surf);
                 std::cout << "[Capture] frames=" << captureFrames << " loaded=" << st.loaded << "/" << st.total_chunks
@@ -362,6 +455,29 @@ int main(int argc, char **argv)
                           << " kernel=" << maxKernelMs << "ms, avg kernel (idle)="
                           << (settledFrames > 0 ? settledKernelMs / settledFrames : 0.0) << "ms]"
                           << " saved " << opts.capturePath << "\n";
+                for (const Phase& p : phases)
+                {
+                    const double n = static_cast<double>(std::max<size_t>(p.times.size(), 1));
+                    std::cout << "[Frames] " << p.name << " " << FrameStats(p.times);
+                    if (!p.times.empty())
+                        std::cout << " | avg update " << p.update / n << " flush " << p.flush / n << " kernel " << p.kernel / n << " ms";
+                    std::cout << "\n";
+                    if (opts.stats && p.trace[GPUDDA::STAT_PRIMARY_RAYS] > 0)
+                    {
+                        const double rays = static_cast<double>(p.trace[GPUDDA::STAT_PRIMARY_RAYS]);
+                        const double sh = static_cast<double>(std::max(p.trace[GPUDDA::STAT_SHADOW_RAYS], 1ull));
+                        std::cout << "[Trace] " << p.name << " per primary ray: steps " << p.trace[GPUDDA::STAT_PRIMARY_STEPS] / rays
+                                  << ", fallback traces " << p.trace[GPUDDA::STAT_FALLBACK_TRACES] / rays
+                                  << ", cache misses " << p.trace[GPUDDA::STAT_CACHE_MISSES] / rays
+                                  << ", shadow rays " << p.trace[GPUDDA::STAT_SHADOW_RAYS] / rays
+                                  << " (" << p.trace[GPUDDA::STAT_SHADOW_STEPS] / sh << " steps each)"
+                                  << " | all rays: outer " << p.trace[GPUDDA::STAT_OUTER_STEPS] / rays
+                                  << " inner " << p.trace[GPUDDA::STAT_INNER_STEPS] / rays
+                                  << " fallback " << p.trace[GPUDDA::STAT_FALLBACK_STEPS] / rays
+                                  << " DF-skipped cells " << p.trace[GPUDDA::STAT_DF_SKIPPED] / rays
+                                  << " column skips " << p.trace[GPUDDA::STAT_COLUMN_SKIPS] / rays << "\n";
+                    }
+                }
                 std::cout << "[Capture] loaded per cascade:";
                 for (uint32_t k = 0; k < st.cascades; ++k) std::cout << " " << st.loaded_per_cascade[k];
                 std::cout << "\n";
@@ -379,5 +495,6 @@ int main(int argc, char **argv)
 		Logger::getInstance().write("FPS", frameTime > 0.0 ? std::to_string(1.0 / frameTime) : std::string("0"));
         Logger::getInstance().update();
     }
+    cudaGraphicsUnregisterResource(presentResource);
     cudaFree(d_pixels);
 }

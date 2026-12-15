@@ -1,4 +1,5 @@
 #include "VolumeRaytracer.cuh"
+#include "VariableRegistry.h"
 
 #include "helper_math.h"
 #include <chrono>
@@ -717,29 +718,34 @@ void VoxelRaytracer3D::UploadVoxelBufferDataBounds(Bounds3Df *bounds, size_t cou
 // must not report a zero-normal ("started inside") hit.
 //
 // tLimit bounds the walk (in cells along the ray from `origin`); entryNormal is the face the
-// ray entered through when `origin` is not the ray's start (fallback segments).
-// With kFallback, a super-chunk that has no data yet (SC_NOT_RESIDENT) is not treated as air:
-// the ray's segment inside it is traced through the next coarser cascade that has data there
-// (see FallbackTrace); out_cascade then reports which cascade the hit came from.
+// ray entered through when `origin` is not the ray's start (hand-over points).
+// A super-chunk that has no data yet (SC_NOT_RESIDENT) is not treated as air: when out_handover is
+// given the trace stops at its entry and reports the ray parameter there (cells), and the caller
+// continues the ray in the next coarser cascade from that point (it covers the same space).  Without
+// out_handover (coarsest cascade) such a super-chunk is skipped as air.
 // ---------------------------------------------------------------------------
-template <bool kFallback>
+
+
+__device__ unsigned long long g_traceStats[TRACE_STAT_STRIPES * STAT_COUNT];
+DEVICE_VARIABLE(int, g_traceStatsOn)
+
+
+// Puts the outer DDA at ray parameter t: the cell containing the point and its next boundary crossings.
+__device__ __forceinline__ void ReenterGrid(float t, float ox, float oy, float oz, float dx, float dy, float dz,
+    int& cx, int& cy, int& cz, float& tmx, float& tmy, float& tmz)
+{
+    cx = (int)floorf(ox + t * dx);
+    cy = (int)floorf(oy + t * dy);
+    cz = (int)floorf(oz + t * dz);
+    tmx = dx != 0.0f ? ((float)(cx + (dx > 0.0f)) - ox) / dx : FLT_INF;
+    tmy = dy != 0.0f ? ((float)(cy + (dy > 0.0f)) - oy) / dy : FLT_INF;
+    tmz = dz != 0.0f ? ((float)(cz + (dz > 0.0f)) - oz) / dz : FLT_INF;
+}
+
 __device__ bool RaytraceCascadeImpl(int maxSteps, float3 origin, float3 ray,
     const CascadeView& view, const uint32_t* pool, int3 dims, int factor, bool ignoreInsideHit,
-    float tLimit, float3 entryNormal, const CascadeTable* table, int cascadeIndex,
-    int& out_steps, float3& out_normal, float3& out_pos, int* out_lod, int* out_cascade);
-
-// Traces the part of a ray that lies inside a super-chunk of cascade `from` that has no data yet
-// (world, camera relative: starts at `a`, `length` long) through the next coarser cascade that
-// has data at that place.
-__device__ __noinline__ bool FallbackTrace(int maxSteps, const CascadeTable& table, int from,
-    float3 a, float3 ray, float length, float3 entryNormal,
-    int& out_steps, float3& out_normal, float3& out_pos, int* out_lod, int& out_cascade);
-
-template <bool kFallback>
-__device__ bool RaytraceCascadeImpl(int maxSteps, float3 origin, float3 ray,
-    const CascadeView& view, const uint32_t* pool, int3 dims, int factor, bool ignoreInsideHit,
-    float tLimit, float3 entryNormal, const CascadeTable* table, int cascadeIndex,
-    int& out_steps, float3& out_normal, float3& out_pos, int* out_lod, int* out_cascade)
+    float tLimit, float3 entryNormal,
+    int& out_steps, float3& out_normal, float3& out_pos, int* out_lod, float* out_handover)
 {
     float3 start = origin;
     const float invFactor = 1.0f / (float)factor;
@@ -808,6 +814,11 @@ __device__ bool RaytraceCascadeImpl(int maxSteps, float3 origin, float3 ray,
     const uint8_t*  distField = view.dist;
     const int   baseBrickDim = factor;
     int   hitLod = 0;
+    int   innerSteps = 0, handovers = 0, dfSkipped = 0;   // trace stats
+    constexpr int kMaxSolidRunCells = 2;
+    int   failedCol = -1;      // column whose top skip did not apply (not retried while inside it)
+    int   columnSkips = 0;
+    int   solidRunCells = 0;
 
     // Helper lambda (expressed as a macro to avoid CUDA lambda pitfalls):
     // Advances outer DDA one step, updating cx/cy/cz, tmx/tmy/tmz, hitNormal.
@@ -834,14 +845,15 @@ __device__ bool RaytraceCascadeImpl(int maxSteps, float3 origin, float3 ray,
             (unsigned)cz >= (unsigned)lD)
             break;
 
-        // Virtual cell -> physical slot of the toroidal grid.  The offset is already
-        // reduced modulo the grid size on the host.
+        // Virtual cell -> physical slot of the toroidal grid.  The offset is already reduced
+        // modulo the grid size on the host and the cell is inside the grid (checked above), so
+        // one conditional subtraction wraps it (an integer modulo by a runtime value is slow).
         int tcx = cx + view.cell_offset.x;
         int tcy = cy + view.cell_offset.y;
         int tcz = cz + view.cell_offset.z;
-        tcx = wrap(tcx, lW);
-        tcy = wrap(tcy, lH);
-        tcz = wrap(tcz, lD);
+        if (tcx >= lW) tcx -= lW;
+        if (tcy >= lH) tcy -= lH;
+        if (tcz >= lD) tcz -= lD;
 
         const uint32_t chunkIdx = GetSampleIndex(tcx, tcy, tcz, lW, lH);
         const bool occupied = ((gridRaw[chunkIdx >> 5] >> (chunkIdx & 31)) & 1u) != 0;
@@ -857,57 +869,71 @@ __device__ bool RaytraceCascadeImpl(int maxSteps, float3 origin, float3 ray,
         if (!occupied)
         {
             insideRun = false;
-            const uint32_t scd = view.sc_dist[chunkIdx >> 9];
-            if (kFallback && (scd & SC_NOT_RESIDENT))
+            // ---- 2.5D column skip ----
+            // Each super-chunk column (8 x 8 cells) knows the row above the highest content a ray can
+            // meet in it (including coarser-cascade fallback content where it has no data).  A ray that
+            // stays above it while crossing the column leaves it in one step; a descending ray that is
+            // above it drops straight to it.  Unlike the distance fields this works right after chunks
+            // stream in, and it handles rays skimming over the terrain and sky rays.
             {
-                // This super-chunk has no data yet.  Trace the part of the ray inside it through
-                // the coarser cascades, then continue after it.
-                const int lox = cx & ~7, loy = cy & ~7, loz = cz & ~7;
-                float tB = FLT_INF;
-                if (dx > 0.0f) tB = fminf(tB, ((float)(lox + 8) - ox) / dx);
-                else if (dx < 0.0f) tB = fminf(tB, ((float)lox - ox) / dx);
-                if (dy > 0.0f) tB = fminf(tB, ((float)(loy + 8) - oy) / dy);
-                else if (dy < 0.0f) tB = fminf(tB, ((float)loy - oy) / dy);
-                if (dz > 0.0f) tB = fminf(tB, ((float)(loz + 8) - oz) / dz);
-                else if (dz < 0.0f) tB = fminf(tB, ((float)loz - oz) / dz);
+                const int col = (tcx >> 3) + (tcz >> 3) * (lW >> 3);
+                if (col != failedCol)
+                {
+                    const int topW = view.col_top[col];
+                    const float top = topW == INT_MIN ? -1e9f : (float)(topW - view.cell_base_y);
+                    const float tA = fmaxf(0.0f, fmaxf(AxisEntryTime(tmx, tdx, dx),
+                                             fmaxf(AxisEntryTime(tmy, tdy, dy), AxisEntryTime(tmz, tdz, dz))));
+                    const int rx0 = cx & ~7, rz0 = cz & ~7;
+                    const float tBx = dx > 0.0f ? ((float)(rx0 + 8) - ox) / dx : (dx < 0.0f ? ((float)rx0 - ox) / dx : FLT_INF);
+                    const float tBz = dz > 0.0f ? ((float)(rz0 + 8) - oz) / dz : (dz < 0.0f ? ((float)rz0 - oz) / dz : FLT_INF);
+                    const float tB = fminf(tBx, tBz);
+                    const float yA = oy + tA * dy;
+                    float tSkip = -1.0f;
+                    if (fminf(yA, oy + tB * dy) >= top) tSkip = tB;                  // above it all the way
+                    else if (dy < 0.0f && yA > top + 1e-3f) tSkip = (top - oy) / dy;  // drop to the top
+                    if (tSkip > tA + 1e-4f)
+                    {
+                        if (!(tSkip < tLimit)) break;    // bounded walk (fallback segment) ends in the gap
+                        ReenterGrid(tSkip + 1e-4f, ox, oy, oz, dx, dy, dz, cx, cy, cz, tmx, tmy, tmz);
+
+                        hitNormal = tSkip == tB ? (tBx <= tBz ? make_float3((float)sx, 0.0f, 0.0f) : make_float3(0.0f, 0.0f, (float)sz))
+                                                : make_float3(0.0f, (float)sy, 0.0f);
+                        ++total;
+                        ++columnSkips;
+                        continue;
+                    }
+                    failedCol = col;
+                }
+            }
+            const uint32_t scd = view.sc_dist[chunkIdx >> 9];
+            if (scd & SC_NOT_RESIDENT)
+            {
+                // This super-chunk has no data yet.
                 const float tA = fmaxf(0.0f, fmaxf(AxisEntryTime(tmx, tdx, dx),
                                         fmaxf(AxisEntryTime(tmy, tdy, dy), AxisEntryTime(tmz, tdz, dz))));
-                const float tEnd = fminf(tB, tLimit);
-                if (tEnd > tA)
+                if (out_handover)
                 {
-                    const float cellWorld = (float)factor * view.scale;
-                    const float3 a = make_float3(
-                        ((ox + tA * dx) * (float)factor - view.origin.x) * view.scale,
-                        ((oy + tA * dy) * (float)factor - view.origin.y) * view.scale,
-                        ((oz + tA * dz) * (float)factor - view.origin.z) * view.scale);
-                    int fsteps = 0, fcascade = cascadeIndex, flod = 0;
-                    float3 fnormal = make_float3(0.0f, 0.0f, 0.0f), fpos = fnormal;
-                    const bool fhit = FallbackTrace(maxSteps, *table, cascadeIndex, a, ray, (tEnd - tA) * cellWorld,
-                                                    hitNormal, fsteps, fnormal, fpos, &flod, fcascade);
-                    total += fsteps;
-                    if (fhit)
-                    {
-                        hitNormal = fnormal;
-                        hitPos = fpos;
-                        hitLod = flod;
-                        if (out_cascade) *out_cascade = fcascade;
-                        hit = true;
-                        goto done;
-                    }
+                    // The next coarser cascade continues the ray from here.  (Tracing just this
+                    // super-chunk through it and coming back cost a call per super-chunk without data,
+                    // with all the cascade setup: that made the first seconds of streaming and fast
+                    // flights crawl.  Behind a missing chunk the ray now sees the coarser version.)
+                    *out_handover = tA;
+                    ++handovers;
+                    goto done;
                 }
-                // Walk the DDA out of the super-chunk.
-                while (true)
-                {
-                    DDA_OUTER_STEP();
-                    if ((unsigned)cx >= (unsigned)lW ||
-                        (unsigned)cy >= (unsigned)lH ||
-                        (unsigned)cz >= (unsigned)lD)
-                        goto done;
-                    if ((cx & ~7) != lox || (cy & ~7) != loy || (cz & ~7) != loz) break;
-                }
+                // Coarsest cascade: nothing to fall back to, jump straight out of the super-chunk.
+                const int lox = cx & ~7, loy = cy & ~7, loz = cz & ~7;
+                const float tBx = dx > 0.0f ? ((float)(lox + 8) - ox) / dx : (dx < 0.0f ? ((float)lox - ox) / dx : FLT_INF);
+                const float tBy = dy > 0.0f ? ((float)(loy + 8) - oy) / dy : (dy < 0.0f ? ((float)loy - oy) / dy : FLT_INF);
+                const float tBz = dz > 0.0f ? ((float)(loz + 8) - oz) / dz : (dz < 0.0f ? ((float)loz - oz) / dz : FLT_INF);
+                const float tB = fminf(tBx, fminf(tBy, tBz));
+                if (!(tB < tLimit)) break;
+                ReenterGrid(tB + 1e-4f, ox, oy, oz, dx, dy, dz, cx, cy, cz, tmx, tmy, tmz);
+                hitNormal = tB == tBx ? make_float3((float)sx, 0.0f, 0.0f)
+                          : (tB == tBy ? make_float3(0.0f, (float)sy, 0.0f) : make_float3(0.0f, 0.0f, (float)sz));
+                ++total;
                 continue;
-            }
-            // ---- Empty-space skip ----
+            }            // ---- Empty-space skip ----
             // Two conservative lower bounds on the Chebyshev distance (in cells) to the nearest
             // occupied cell; value d means cells [0..d-1] from the current one are empty.
             //  * distField: exact per-cell distance, rebuilt off-thread (all ones while stale);
@@ -927,7 +953,9 @@ __device__ bool RaytraceCascadeImpl(int maxSteps, float3 origin, float3 ray,
                 const int face = min(min(min(lx, 7 - lx), min(ly, 7 - ly)), min(lz, 7 - lz));
                 d = max(d, 8 * (dSC - 1) + 1 + face);
             }
+            // ---- Distance-field skip ----
             // Skipped cells are cheap and bounded by the grid, so they do not use up the step budget.
+            dfSkipped += d - 1;
             for (int k = 1; k < d; ++k)
             {
                 if (tmx < tmy && tmx < tmz) {
@@ -954,11 +982,14 @@ __device__ bool RaytraceCascadeImpl(int maxSteps, float3 origin, float3 ray,
                 // Uniform solid cell: nothing is stored, the ray hits where it enters.
                 // hitNormal already holds the entry face (zero if the ray starts inside).
                 const bool startedInside = hitNormal.x == 0.0f && hitNormal.y == 0.0f && hitNormal.z == 0.0f;
-                if (insideRun || (ignoreInsideHit && startedInside))
+                if ((insideRun || (ignoreInsideHit && startedInside)) && solidRunCells < kMaxSolidRunCells)
                 {
                     // Walk out of the solid region the ray was handed over in: neither its far
-                    // side cells nor their faces are real surfaces.
+                    // side cells nor their faces are real surfaces.  Only a short way: a ray that is
+                    // still in solid ground after that is buried (it would otherwise walk through the
+                    // earth to the edge of the cascade).
                     insideRun = true;
+                    ++solidRunCells;
                     DDA_OUTER_STEP();
                     continue;
                 }
@@ -1100,6 +1131,7 @@ __device__ bool RaytraceCascadeImpl(int maxSteps, float3 origin, float3 ray,
                 }
 
                 total += is;
+                innerSteps += is;
                 insideRun = skipRun;
                 if (innerHit) { hit = true; goto done; }
             }
@@ -1112,6 +1144,11 @@ __device__ bool RaytraceCascadeImpl(int maxSteps, float3 origin, float3 ray,
 
 done:
 #undef DDA_OUTER_STEP
+    TraceStatAdd(STAT_INNER_STEPS, innerSteps);
+    TraceStatAdd(STAT_OUTER_STEPS, total - innerSteps);
+    TraceStatAdd(STAT_FALLBACK_TRACES, handovers);
+    TraceStatAdd(STAT_DF_SKIPPED, dfSkipped);
+    TraceStatAdd(STAT_COLUMN_SKIPS, columnSkips);
 
     out_steps  = total;
     out_normal = hitNormal;
@@ -1120,50 +1157,9 @@ done:
     return hit;
 }
 
-// True when the super-chunk of `view` that contains the camera-relative point has data.
-__device__ bool ScResidentAt(const CascadeView& view, int3 dims, int factor, float3 rel)
-{
-    const float invCell = 1.0f / (float)factor;
-    const float inv = 1.0f / view.scale;
-    const int cx = (int)floorf((view.origin.x + rel.x * inv) * invCell);
-    const int cy = (int)floorf((view.origin.y + rel.y * inv) * invCell);
-    const int cz = (int)floorf((view.origin.z + rel.z * inv) * invCell);
-    if ((unsigned)cx >= (unsigned)dims.x || (unsigned)cy >= (unsigned)dims.y || (unsigned)cz >= (unsigned)dims.z)
-        return false;
-    const int tx = wrap(cx + view.cell_offset.x, dims.x);
-    const int ty = wrap(cy + view.cell_offset.y, dims.y);
-    const int tz = wrap(cz + view.cell_offset.z, dims.z);
-    const uint32_t idx = GetSampleIndex(tx, ty, tz, dims.x, dims.y);
-    return (view.sc_dist[idx >> 9] & SC_NOT_RESIDENT) == 0;
-}
-
-__device__ __noinline__ bool FallbackTrace(int maxSteps, const CascadeTable& table, int from,
-    float3 a, float3 ray, float length, float3 entryNormal,
-    int& out_steps, float3& out_normal, float3& out_pos, int* out_lod, int& out_cascade)
-{
-    const int factor = (int)table.brick_dim;
-    const float3 mid = make_float3(a.x + ray.x * length * 0.5f, a.y + ray.y * length * 0.5f,
-                                   a.z + ray.z * length * 0.5f);
-    out_steps = 0;
-    for (int j = from + 1; j < table.count; ++j)
-    {
-        const CascadeView& v = table.view[j];
-        if (!ScResidentAt(v, table.dims, factor, mid))
-            continue;
-        // The segment lies inside one super-chunk of cascade j, which has data: it is authoritative.
-        const float inv = 1.0f / v.scale;
-        const float3 o = make_float3(v.origin.x + a.x * inv, v.origin.y + a.y * inv, v.origin.z + a.z * inv);
-        const float tLimit = length * inv / (float)factor;
-        int steps = 0;
-        const bool hit = RaytraceCascadeImpl<false>(maxSteps, o, ray, v, table.pool, table.dims, factor,
-                                                    /*ignoreInsideHit=*/false, tLimit, entryNormal, nullptr, j,
-                                                    steps, out_normal, out_pos, out_lod, nullptr);
-        out_steps = steps;
-        if (hit) out_cascade = j;
-        return hit;
-    }
-    return false;
-}
+// A window cell (in [0, n)) plus the cascade's cell offset (in [0, n)) -> toroidal slot in [0, n).
+// One conditional subtraction: an integer modulo by a runtime value is slow on the GPU.
+__device__ __forceinline__ int WrapCell(int v, int n) { return v >= n ? v - n : v; }
 
 // ---------------------------------------------------------------------------
 // RaytraceWorld: trace a ray through the nested cascades, finest first.
@@ -1174,8 +1170,10 @@ __device__ __noinline__ bool FallbackTrace(int maxSteps, const CascadeTable& tab
 // out_pos is relative to the camera (world units).
 // ---------------------------------------------------------------------------
 __device__ bool RaytraceWorld(const CascadeTable& table, int startCascade, float3 originRel, float3 dir,
-    int maxStepsPerCascade, int& out_steps, float3& out_normal, float3& out_posRel, int* out_lod, int* out_cascade)
+    int maxStepsPerCascade, int& out_steps, float3& out_normal, float3& out_posRel, int* out_lod, int* out_cascade,
+    bool solidHandOverIsHit)
 {
+    float3 handOverNormal = make_float3(0.0f, 0.0f, 0.0f);   // face through which the ray entered this cascade
     const int factor = (int)table.brick_dim;
     const float3 dimsUnits = make_float3(
         (float)(table.dims.x * factor), (float)(table.dims.y * factor), (float)(table.dims.z * factor));
@@ -1202,14 +1200,14 @@ __device__ bool RaytraceWorld(const CascadeTable& table, int startCascade, float
             view.origin.y + (originRel.y + dir.y * tWorld) * inv,
             view.origin.z + (originRel.z + dir.z * tWorld) * inv);
 
-        // Exit of this cascade's box along the ray (grid units).
-        float sExit = FLT_INF;
-        if (dir.x > 0.0f) sExit = fminf(sExit, (dimsUnits.x - o.x) / dir.x);
-        else if (dir.x < 0.0f) sExit = fminf(sExit, (0.0f - o.x) / dir.x);
-        if (dir.y > 0.0f) sExit = fminf(sExit, (dimsUnits.y - o.y) / dir.y);
-        else if (dir.y < 0.0f) sExit = fminf(sExit, (0.0f - o.y) / dir.y);
-        if (dir.z > 0.0f) sExit = fminf(sExit, (dimsUnits.z - o.z) / dir.z);
-        else if (dir.z < 0.0f) sExit = fminf(sExit, (0.0f - o.z) / dir.z);
+        // Exit of this cascade's box along the ray (grid units), and the face it leaves through.
+        const float sx = dir.x > 0.0f ? (dimsUnits.x - o.x) / dir.x : (dir.x < 0.0f ? (0.0f - o.x) / dir.x : FLT_INF);
+        const float sy = dir.y > 0.0f ? (dimsUnits.y - o.y) / dir.y : (dir.y < 0.0f ? (0.0f - o.y) / dir.y : FLT_INF);
+        const float sz = dir.z > 0.0f ? (dimsUnits.z - o.z) / dir.z : (dir.z < 0.0f ? (0.0f - o.z) / dir.z : FLT_INF);
+        const float sExit = fminf(sx, fminf(sy, sz));
+        const float3 exitNormal = sExit == sx ? make_float3(dir.x > 0.0f ? 1.0f : -1.0f, 0.0f, 0.0f)
+                                : (sExit == sy ? make_float3(0.0f, dir.y > 0.0f ? 1.0f : -1.0f, 0.0f)
+                                               : make_float3(0.0f, 0.0f, dir.z > 0.0f ? 1.0f : -1.0f));
         const float tExit = tWorld + fmaxf(sExit, 0.0f) * view.scale;
 
         // Content slab of this cascade: above y_max_rel there is nothing to hit.  A ray that is
@@ -1240,33 +1238,171 @@ __device__ bool RaytraceWorld(const CascadeTable& table, int startCascade, float
             int steps = 0;
             float3 normal, pos;
             int lod = 0;
-            int hitCascade = k;   // a hit in a super-chunk without data comes from a coarser cascade
-            if (RaytraceCascadeImpl<true>(maxStepsPerCascade, oTrace, dir, view, table.pool, table.dims, factor,
-                                /*ignoreInsideHit=*/k > startCascade, FLT_INF, make_float3(0.0f, 0.0f, 0.0f),
-                                &table, k, steps, normal, pos, &lod, &hitCascade))
+            float handover = -1.0f;   // ray parameter (cells) where the ray reached a super-chunk without data
+            // Handed over inside solid ground (the coarser cascade's surface is a little higher at the
+            // border): for camera rays that is a hit on the LOD step at the hand-over face.  Ignoring it
+            // (needed for shadow rays, which would otherwise shadow themselves) lets the ray walk through
+            // the ground and shows a crack along the cascade border.
+            const float3 entryNormal = (solidHandOverIsHit && k > startCascade && tTrace == tWorld) ? handOverNormal
+                                                                                                  : make_float3(0.0f, 0.0f, 0.0f);
+            if (RaytraceCascadeImpl(maxStepsPerCascade, oTrace, dir, view, table.pool, table.dims, factor,
+                                /*ignoreInsideHit=*/k > startCascade, FLT_INF, entryNormal,
+                                steps, normal, pos, &lod, k + 1 < table.count ? &handover : nullptr))
             {
-                const CascadeView& hitView = table.view[hitCascade];
                 out_steps = total + steps;
                 out_normal = normal;
-                out_posRel = make_float3((pos.x - hitView.origin.x) * hitView.scale,
-                                         (pos.y - hitView.origin.y) * hitView.scale,
-                                         (pos.z - hitView.origin.z) * hitView.scale);
+                out_posRel = make_float3((pos.x - view.origin.x) * view.scale,
+                                         (pos.y - view.origin.y) * view.scale,
+                                         (pos.z - view.origin.z) * view.scale);
                 if (out_lod) *out_lod = lod;
-                if (out_cascade) *out_cascade = hitCascade;
+                if (out_cascade) *out_cascade = k;
                 return true;
             }
             total += steps;
             lastNormal = normal;
+            if (handover >= 0.0f)
+            {
+                // Continue in the next coarser cascade at the super-chunk that has no data.
+                tWorld = tTrace + handover * (float)factor * view.scale;
+                handOverNormal = normal;
+                continue;
+            }
         }
 
         // Hand over to the next cascade at the exit of this box.
         if (!(sExit < FLT_INF)) break;
         tWorld = tExit;
+        handOverNormal = exitNormal;
     }
 
     out_steps = total;
     out_normal = lastNormal;
     return false;
+}
+
+__device__ bool VoxelSolidAt(const CascadeTable& table, int cascade, float3 u)
+{
+    const CascadeView& view = table.view[cascade];
+    const int factor = (int)table.brick_dim;
+    const float invCell = 1.0f / (float)factor;
+    const int cx = (int)floorf(u.x * invCell);
+    const int cy = (int)floorf(u.y * invCell);
+    const int cz = (int)floorf(u.z * invCell);
+    const int3 dims = table.dims;
+    if ((unsigned)cx >= (unsigned)dims.x || (unsigned)cy >= (unsigned)dims.y || (unsigned)cz >= (unsigned)dims.z)
+        return false;
+    const int tx = WrapCell(cx + view.cell_offset.x, dims.x);
+    const int ty = WrapCell(cy + view.cell_offset.y, dims.y);
+    const int tz = WrapCell(cz + view.cell_offset.z, dims.z);
+    const uint32_t idx = GetSampleIndex(tx, ty, tz, dims.x, dims.y);
+    if (((view.occupancy[idx >> 5] >> (idx & 31)) & 1u) == 0u)
+        return false;
+    const uint32_t slot = view.indices[idx];
+    if (slot == BRICK_SOLID) return true;
+    if (slot == BRICK_EMPTY) return false;
+
+    const int lod = (int)view.sc_lod[idx / CELLS_PER_SC_TILE];
+    const int bd = factor >> lod;
+    const float inv = 1.0f / (float)(1 << lod);
+    const int vx = min(max((int)floorf((u.x - (float)(cx * factor)) * inv), 0), bd - 1);
+    const int vy = min(max((int)floorf((u.y - (float)(cy * factor)) * inv), 0), bd - 1);
+    const int vz = min(max((int)floorf((u.z - (float)(cz * factor)) * inv), 0), bd - 1);
+    const uint32_t vi = GetSampleIndex(vx, vy, vz, bd, bd);
+    return ((table.pool[(size_t)slot + 1 + (vi >> 5)] >> (vi & 31)) & 1u) != 0u;
+}
+
+__device__ void VoxelCentre(const CascadeTable& table, int cascade, int lod, float3 hitRel,
+    float3 faceNormal, float3& centerRel, float3& gridCentre, float& voxelSize)
+{
+    const CascadeView& view = table.view[cascade];
+    const float inv = 1.0f / view.scale;
+    const float vsU = (float)(1 << lod);              // voxel edge in grid units
+    voxelSize = vsU * view.scale;
+
+    // A point just inside the hit voxel, in grid units, snapped to the voxel centre.
+    const float3 inside = hitRel - faceNormal * (0.25f * voxelSize);
+    const float3 u = make_float3(view.origin.x + inside.x * inv,
+                                 view.origin.y + inside.y * inv,
+                                 view.origin.z + inside.z * inv);
+    gridCentre = make_float3((floorf(u.x / vsU) + 0.5f) * vsU,
+                             (floorf(u.y / vsU) + 0.5f) * vsU,
+                             (floorf(u.z / vsU) + 0.5f) * vsU);
+    centerRel = make_float3((gridCentre.x - view.origin.x) * view.scale,
+                            (gridCentre.y - view.origin.y) * view.scale,
+                            (gridCentre.z - view.origin.z) * view.scale);
+}
+
+// Like VoxelSolidAt, for the normal's neighbourhood: 0 empty, 1 solid, 2 in a chunk of another LOD
+// (its occupancy is blockier or finer, so it would bend the normal along the chunk border),
+// 3 unknown (outside the window or in a super-chunk that has no data yet).
+__device__ int VoxelSampleAt(const CascadeTable& table, int cascade, int wantLod, float3 u)
+{
+    const CascadeView& view = table.view[cascade];
+    const int factor = (int)table.brick_dim;
+    const float invCell = 1.0f / (float)factor;
+    const int cx = (int)floorf(u.x * invCell);
+    const int cy = (int)floorf(u.y * invCell);
+    const int cz = (int)floorf(u.z * invCell);
+    const int3 dims = table.dims;
+    if ((unsigned)cx >= (unsigned)dims.x || (unsigned)cy >= (unsigned)dims.y || (unsigned)cz >= (unsigned)dims.z)
+        return 3;
+    const int tx = WrapCell(cx + view.cell_offset.x, dims.x);
+    const int ty = WrapCell(cy + view.cell_offset.y, dims.y);
+    const int tz = WrapCell(cz + view.cell_offset.z, dims.z);
+    const uint32_t idx = GetSampleIndex(tx, ty, tz, dims.x, dims.y);
+    if (view.sc_dist[idx / CELLS_PER_SC_TILE] & SC_NOT_RESIDENT) return 3;
+    const int lod = (int)view.sc_lod[idx / CELLS_PER_SC_TILE];
+    if (lod != wantLod) return 2;
+    if (((view.occupancy[idx >> 5] >> (idx & 31)) & 1u) == 0u) return 0;
+    const uint32_t slot = view.indices[idx];
+    if (slot == BRICK_SOLID) return 1;
+    if (slot == BRICK_EMPTY) return 0;
+    const int bd = factor >> lod;
+    const float inv = 1.0f / (float)(1 << lod);
+    const int vx = min(max((int)floorf((u.x - (float)(cx * factor)) * inv), 0), bd - 1);
+    const int vy = min(max((int)floorf((u.y - (float)(cy * factor)) * inv), 0), bd - 1);
+    const int vz = min(max((int)floorf((u.z - (float)(cz * factor)) * inv), 0), bd - 1);
+    const uint32_t vi = GetSampleIndex(vx, vy, vz, bd, bd);
+    return (int)((table.pool[(size_t)slot + 1 + (vi >> 5)] >> (vi & 31)) & 1u);
+}
+
+__device__ int VoxelNormal(const CascadeTable& table, int cascade, int lod, float3 gridCentre, float3& normal)
+{
+    const float vsU = (float)(1 << lod);
+    // The normal is the direction away from the solid neighbours (negative occupancy gradient).
+    // Samples are taken in point-symmetric pairs (o, -o).  Samples in a chunk of another LOD or without
+    // data are replaced by a flat-ground prior (see below), so chunk and cascade borders do not show.
+    float3 g = make_float3(0.0f, 0.0f, 0.0f);
+    bool incomplete = false, seam = false;
+    for (int z = -2; z <= 2; ++z)
+        for (int y = -2; y <= 2; ++y)
+            for (int x = -2; x <= 2; ++x)
+            {
+                // One offset of each pair: the half-space after the centre in (z, y, x) order.
+                if (z < 0 || (z == 0 && (y < 0 || (y == 0 && x <= 0)))) continue;
+                int a = VoxelSampleAt(table, cascade, lod, make_float3(gridCentre.x + x * vsU, gridCentre.y + y * vsU, gridCentre.z + z * vsU));
+                int b = VoxelSampleAt(table, cascade, lod, make_float3(gridCentre.x - x * vsU, gridCentre.y - y * vsU, gridCentre.z - z * vsU));
+                if (a == 3 || b == 3) incomplete = true;
+                if (a > 1 || b > 1)
+                {
+                    // A sample that cannot be trusted is replaced by flat ground continuing at this voxel's
+                    // height (solid below, empty above; at the same height it mirrors the other sample).
+                    // Dropping the pair instead leaves a lopsided set of samples, which tilts the normal
+                    // sideways along chunk and cascade borders.
+                    seam = true;
+                    const int pa = y < 0 ? 1 : 0, pb = y > 0 ? 1 : 0;
+                    if (a > 1 && b > 1) { a = pa; b = pb; }
+                    else if (a > 1) a = y == 0 ? b : pa;
+                    else b = y == 0 ? a : pb;
+                }
+                const float w = __expf(-0.3f * (float)(x * x + y * y + z * z)) * (float)(a - b);
+                g.x -= x * w; g.y -= y * w; g.z -= z * w;
+            }
+    const float len2 = dot(g, g);
+    const int flags = seam ? 4 : 0;
+    if (len2 <= 1e-6f) return flags;
+    normal = g * rsqrtf(len2);
+    return (incomplete ? 2 : 1) | flags;
 }
 
 RayTraceResults<float3> VoxelRaytracer3D::Raytrace(std::vector<float3> origin, std::vector<float3> ray)

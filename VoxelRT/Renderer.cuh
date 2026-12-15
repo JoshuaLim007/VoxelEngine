@@ -45,8 +45,16 @@ namespace GPUDDA
 
 		void SetOrthoWindowSize(float2 windowSize);
 
-		// 0 = shaded terrain, 1 = tint every voxel by its total LOD (cascade + chunk LOD).
+		// 0 = shaded terrain, 1 = tint every voxel by its total LOD (cascade + chunk LOD),
+		// 2 = heatmap of primary-ray steps, 3 = heatmap of shading work (shadow steps + neighbourhood
+		// samples of shading-cache misses), 4 = per-voxel normals.
 		void SetDebugView(int mode);
+		constexpr int DEBUG_VIEW_COUNT = 5;
+
+		// Trace counters (TraceStat in VolumeRaytracer.cuh); enabling them slows rendering down.
+		void SetTraceStats(bool enabled);
+		void ResetTraceStats();
+		void ReadTraceStats(unsigned long long out[STAT_COUNT]);
 
 		void RenderScreen(
 			VoxelRaytracer3D* rt,
@@ -60,13 +68,13 @@ namespace GPUDDA
 
 		// Streamed world: camera-relative rays through the nested cascades described by
 		// `table` (built by ChunkStreamingManager for the same camera position).
-		// camera_world_y is only used for height-based colouring.
+		// camera_world is only used for the per-voxel colouring (absolute voxel cell, height).
 		void RenderScreenCascades(
 			const CascadeTable& table,
 			uint32_t screen_width,
 			uint32_t screen_height,
 			void* d_screen_texture,
-			double camera_world_y,
+			double3 camera_world,
 			float3 camera_fwd,
 			float3 camera_up,
 			float3 camera_right);

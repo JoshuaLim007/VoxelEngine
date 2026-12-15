@@ -4,6 +4,10 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
 
 namespace GPUDDA {
 namespace Terrain {
@@ -11,42 +15,61 @@ namespace Terrain {
 namespace {
 
 // ---------------------------------------------------------------------------
-// World shape parameters
+// World shape parameters.  Lengths are authored in metres and multiplied by kWorldScale
+// (voxels per metre), so the voxels are 1/kWorldScale m (micro voxels).
 // ---------------------------------------------------------------------------
-constexpr double kHeightBase   = 256.0;   // mean ground height
-constexpr double kHeightAmp    = 800.0;   // fBm multiplier
-constexpr double kHeightWave   = 8000.0;  // wavelength of the first fBm octave
-constexpr int    kMaxOctaves   = 8;
+constexpr double kWorldScale   = WORLD_SCALE;
+constexpr double kHeightBase   = 500.0 * kWorldScale;   // mean ground height
+constexpr double kHeightAmp    = 750.0 * kWorldScale;   // fBm multiplier (peaks ~1-2 km)
+constexpr double kHeightWave   = 2500.0 * kWorldScale;  // wavelength of the first fBm octave
+constexpr int    kMaxOctaves   = 13;      // down to ~0.6 m wavelength (6 voxels) at 10 voxels per metre
+// Octaves shorter than kSmoothWave lose amplitude faster than they lose wavelength, so the ground is
+// smoother at the metre scale (gentle grassy slopes) while the large shapes keep their relief.
+constexpr double kSmoothWave   = 300.0 * kWorldScale;
+constexpr double kFineGain     = 0.42;
+// Amplitude of the next fBm octave, given the current one and the next wavelength.
+constexpr double NextOctaveAmp(double amp, double nextWave) {
+    return amp * (nextWave >= kSmoothWave ? 0.5 : kFineGain);
+}
 // Large-scale octaves (wavelength 2x, 4x, ... the base one) give the far field relief that is
 // still taller than its coarse voxels; their amplitude decays only slowly (kLowDecay per octave).
 constexpr int    kLowOctaves   = 10;
-constexpr double kLowDecay     = 0.85;
-// Every octave is clamped to [-1, 1], so |fBm| < the sum of all amplitudes (computed, not typed in).
+constexpr double kLowDecay     = 0.7;
+// Mountain ranges vs plains: a very low-frequency mask in [kMaskMin, 1] scales the fBm octaves
+// and the first kMaskedLowOctaves large-scale octaves; the rest of those (>= 10 km) are not masked.
+constexpr int    kMaskedLowOctaves = 1;
+constexpr double kMaskWave     = 18000.0 * kWorldScale;
+constexpr double kMaskMin      = 0.18;
+// Every octave is clamped to [-1, 1] and the mask is <= 1, so |fBm| < the sum of all amplitudes
+// (computed from the same amplitude schedule as the evaluators, not typed in).
 constexpr double HeightSumBound() {
     double sum = 0.0, amp = 1.0;
     for (int j = 1; j <= kLowOctaves; ++j) { amp *= kLowDecay; sum += amp; }
     amp = 1.0;
-    for (int i = 0; i < kMaxOctaves; ++i) { sum += amp; amp *= 0.5; }
+    double wave = kHeightWave;
+    for (int i = 0; i < kMaxOctaves; ++i) { sum += amp; wave *= 0.5; amp = NextOctaveAmp(amp, wave); }
     return sum;
 }
 constexpr double kGlobalMinH   = kHeightBase - HeightSumBound() * kHeightAmp;
 constexpr double kGlobalMaxH   = kHeightBase + HeightSumBound() * kHeightAmp;
 
-constexpr double kOverhangAmp  = 28.0;    // max vertical displacement of the surface
-constexpr double kCaveMinDepth = 3.0;     // tunnels start this far below the surface
-constexpr double kCaveMaxDepth = 600.0;   // below this everything is solid bedrock
+constexpr double kOverhangAmp  = 8.0 * kWorldScale;    // max vertical displacement of the surface (small ledges)
+// Caves are a shallow band under the surface: they can only be seen where they open to it, and
+// every carved brick costs generation time and pool memory (a 600 m band cost ~3/4 of both).
+constexpr double kCaveMinDepth = 3.0 * kWorldScale;     // tunnels start this far below the surface
+constexpr double kCaveMaxDepth = 40.0 * kWorldScale;    // below this everything is solid bedrock
 constexpr double kTunnelWidth  = 0.07;    // |noise| threshold of a tunnel
 constexpr double kCavernLevel  = 0.62;    // noise above this is a cavern
 
-constexpr double kIslandMinY   = 840.0;   // floating island layer
-constexpr double kIslandMaxY   = 1360.0;
-constexpr double kIslandCenter = 1100.0;
-constexpr double kIslandHalf   = 260.0;
+constexpr double kIslandMinY   = 840.0 * kWorldScale;   // floating island layer
+constexpr double kIslandMaxY   = 1360.0 * kWorldScale;
+constexpr double kIslandCenter = 1100.0 * kWorldScale;
+constexpr double kIslandHalf   = 260.0 * kWorldScale;
 
 // LODs coarser than this drop the corresponding 3D feature.
-constexpr double kOverhangMaxVoxel = 16.0;
-constexpr double kCaveMaxVoxel     = 8.0;
-constexpr double kIslandMaxVoxel   = 64.0;
+constexpr double kOverhangMaxVoxel = 4.5 * kWorldScale;
+constexpr double kCaveMaxVoxel     = 2.0 * kWorldScale;
+constexpr double kIslandMaxVoxel   = 64.0 * kWorldScale;
 
 enum Seeds : uint32_t {
     kSeedHeight   = 0x1000u,
@@ -55,6 +78,7 @@ enum Seeds : uint32_t {
     kSeedTunnelB  = 0x4000u,
     kSeedCavern   = 0x5000u,
     kSeedIsland   = 0x6000u,
+    kSeedMask     = 0x7000u,
 };
 
 // ---------------------------------------------------------------------------
@@ -187,8 +211,18 @@ double Perlin2(double x, double z, uint32_t seed) {
 // ---------------------------------------------------------------------------
 // Fields
 // ---------------------------------------------------------------------------
+// In [kMaskMin, 1]: 1 in mountain ranges, kMaskMin in the plains between them.
+inline double MaskFromNoise(double n) {
+    double t = (n + 0.2) / 0.6;
+    t = t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
+    return kMaskMin + (1.0 - kMaskMin) * (t * t * (3.0 - 2.0 * t));
+}
+
+// The unmasked large-scale octaves are summed into `base`, the masked octaves into `detail`; the height
+// is kHeightBase + kHeightAmp * (base + mask * detail).  HeightRow uses the same octaves, amplitudes
+// and order, so both evaluators produce identical sums.
 double HeightAt(double x, double z, double voxel) {
-    double sum = 0.0;
+    double base = 0.0, detail = 0.0;
     // Large-scale octaves first (they are always wider than the voxels that need them).
     {
         double amp = 1.0, wave = kHeightWave;
@@ -196,28 +230,32 @@ double HeightAt(double x, double z, double voxel) {
             wave *= 2.0;
             amp *= kLowDecay;
             if (wave < 2.0 * voxel) continue;
-            sum += amp * Perlin2(x / wave, z / wave, kSeedHeight + 0x400u + static_cast<uint32_t>(j) * 977u);
+            (j <= kMaskedLowOctaves ? detail : base) +=
+                amp * Perlin2(x / wave, z / wave, kSeedHeight + 0x400u + static_cast<uint32_t>(j) * 977u);
         }
     }
     double amp = 1.0, wave = kHeightWave;
     for (int i = 0; i < kMaxOctaves; ++i) {
         // An octave narrower than two voxels would only alias.
         if (wave < 2.0 * voxel) break;
-        sum += amp * Perlin2(x / wave, z / wave, kSeedHeight + static_cast<uint32_t>(i) * 977u);
+        detail += amp * Perlin2(x / wave, z / wave, kSeedHeight + static_cast<uint32_t>(i) * 977u);
         wave *= 0.5;
-        amp *= 0.5;
+        amp = NextOctaveAmp(amp, wave);
     }
-    return kHeightBase + kHeightAmp * sum;
+    const double mask = MaskFromNoise(Perlin2(x / kMaskWave, z / kMaskWave, kSeedMask));
+    return kHeightBase + kHeightAmp * (base + mask * detail);
 }
 
 // Heights of one row of voxel-centre columns (x = ox + (i + 0.5) * voxel, i < count) at depth z.
 // Same octaves in the same order as HeightAt (so the sums are identical), but octave-major so
 // that every octave hashes its lattice cell only when the row enters a new one.
 void HeightRow(double ox, double z, uint32_t count, double voxel, float* out) {
-    static thread_local std::vector<double> acc;
-    acc.assign(count, 0.0);
+    static thread_local std::vector<double> base, detail, mask;
+    base.assign(count, 0.0);
+    detail.assign(count, 0.0);
+    mask.assign(count, 0.0);
 
-    auto addOctave = [&](double amp, double wave, uint32_t seed) {
+    auto addOctave = [&](std::vector<double>& acc, double amp, double wave, uint32_t seed) {
         const double zq = z / wave;
         const double fz = std::floor(zq);
         const int64_t iz = static_cast<int64_t>(fz);
@@ -244,18 +282,20 @@ void HeightRow(double ox, double z, uint32_t count, double voxel, float* out) {
             wave *= 2.0;
             amp *= kLowDecay;
             if (wave < 2.0 * voxel) continue;
-            addOctave(amp, wave, kSeedHeight + 0x400u + static_cast<uint32_t>(j) * 977u);
+            addOctave(j <= kMaskedLowOctaves ? detail : base, amp, wave,
+                      kSeedHeight + 0x400u + static_cast<uint32_t>(j) * 977u);
         }
     }
     double amp = 1.0, wave = kHeightWave;
     for (int i = 0; i < kMaxOctaves; ++i) {
         if (wave < 2.0 * voxel) break;
-        addOctave(amp, wave, kSeedHeight + static_cast<uint32_t>(i) * 977u);
+        addOctave(detail, amp, wave, kSeedHeight + static_cast<uint32_t>(i) * 977u);
         wave *= 0.5;
-        amp *= 0.5;
+        amp = NextOctaveAmp(amp, wave);
     }
+    addOctave(mask, 1.0, kMaskWave, kSeedMask);   // 0 + 1 * n == n exactly, as in HeightAt
     for (uint32_t i = 0; i < count; ++i)
-        out[i] = static_cast<float>(kHeightBase + kHeightAmp * acc[i]);
+        out[i] = static_cast<float>(kHeightBase + kHeightAmp * (base[i] + MaskFromNoise(mask[i]) * detail[i]));
 }
 
 // > 0 inside a floating island.
@@ -396,6 +436,94 @@ LodParams MakeLodParams(int lod, int cascade) {
     return p;
 }
 
+// ---------------------------------------------------------------------------
+// Height-map cache.  The vertically stacked super-chunks of a column (same cascade and LOD) share
+// one height map, which is otherwise the largest fixed cost of a chunk.  Maps are built privately
+// and published only when complete; they are immutable and held by shared_ptr for the whole build,
+// so eviction never invalidates a map that is in use.  Concurrent misses may compute a map twice.
+// ---------------------------------------------------------------------------
+struct HeightMap {
+    std::vector<float> h;   // res * res voxel-centre heights, row-major (z, x)
+    float lo = 0.f, hi = 0.f;
+};
+
+struct HeightKey {
+    int64_t sx, sz;
+    int cascade, lod;
+    bool operator==(const HeightKey& o) const {
+        return sx == o.sx && sz == o.sz && cascade == o.cascade && lod == o.lod;
+    }
+};
+
+struct HeightKeyHash {
+    size_t operator()(const HeightKey& k) const {
+        uint64_t h = static_cast<uint64_t>(k.sx) * 0x9E3779B97F4A7C15ULL;
+        h ^= static_cast<uint64_t>(k.sz) * 0xC2B2AE3D27D4EB4FULL + (h >> 29);
+        h ^= static_cast<uint64_t>(k.cascade * 8 + k.lod) * 0x165667B19E3779F9ULL + (h >> 31);
+        return static_cast<size_t>(Mix64(h));
+    }
+};
+
+class HeightMapCache {
+public:
+    static constexpr size_t kBudgetBytes = 128ull * 1024 * 1024;
+
+    std::shared_ptr<const HeightMap> Find(const HeightKey& key) {
+        std::lock_guard<std::mutex> lk(mutex_);
+        auto it = map_.find(key);
+        if (it == map_.end()) return nullptr;
+        lru_.splice(lru_.begin(), lru_, it->second.pos);
+        return it->second.map;
+    }
+
+    void Insert(const HeightKey& key, std::shared_ptr<const HeightMap> m) {
+        const size_t bytes = m->h.size() * sizeof(float);
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (map_.count(key)) return;   // another worker published it first (same content)
+        lru_.push_front(key);
+        map_.emplace(key, Entry{std::move(m), lru_.begin(), bytes});
+        bytes_ += bytes;
+        while (bytes_ > kBudgetBytes && lru_.size() > 1) {
+            auto victim = map_.find(lru_.back());
+            bytes_ -= victim->second.bytes;
+            map_.erase(victim);
+            lru_.pop_back();
+        }
+    }
+
+private:
+    struct Entry {
+        std::shared_ptr<const HeightMap> map;
+        std::list<HeightKey>::iterator pos;
+        size_t bytes;
+    };
+    std::mutex mutex_;
+    std::list<HeightKey> lru_;   // most recently used first
+    std::unordered_map<HeightKey, Entry, HeightKeyHash> map_;
+    size_t bytes_ = 0;
+};
+
+HeightMapCache g_heightCache;
+
+// The height map of super-chunk column (sx, sz); nullptr when the build was cancelled.
+std::shared_ptr<const HeightMap> GetHeightMap(int64_t sx, int64_t sz, int cascade, const LodParams& P,
+                                              double ox, double oz, const std::function<bool()>& cancelled) {
+    const HeightKey key{sx, sz, cascade, P.lod};
+    if (auto m = g_heightCache.Find(key)) return m;
+
+    auto m = std::make_shared<HeightMap>();
+    m->h.resize(static_cast<size_t>(P.res) * P.res);
+    for (uint32_t j = 0; j < P.res; ++j) {
+        if (cancelled && (j & 15u) == 0 && cancelled()) return nullptr;
+        HeightRow(ox, oz + (j + 0.5) * P.voxel, P.res, P.voxel, m->h.data() + static_cast<size_t>(j) * P.res);
+    }
+    const auto [lo, hi] = std::minmax_element(m->h.begin(), m->h.end());
+    m->lo = *lo;
+    m->hi = *hi;
+    g_heightCache.Insert(key, m);
+    return m;
+}
+
 } // namespace
 
 double SurfaceHeight(double x, double z, double voxel) {
@@ -444,12 +572,19 @@ void BuildSuperChunk(int64_t sx, int64_t sy, int64_t sz, int cascade, int lod, S
         }
     }
 
-    // Height map at voxel-centre columns of this chunk.
-    static thread_local std::vector<float> heights;
-    heights.resize(static_cast<size_t>(P.res) * P.res);
-    for (uint32_t j = 0; j < P.res; ++j) {
-        if (cancelled && (j & 15u) == 0 && cancelled()) { out.canceled = true; return; }
-        HeightRow(ox, oz + (j + 0.5) * P.voxel, P.res, P.voxel, heights.data() + static_cast<size_t>(j) * P.res);
+    // Height map at voxel-centre columns of this chunk (shared with the rest of its column).
+    const std::shared_ptr<const HeightMap> heightMap = GetHeightMap(sx, sz, cascade, P, ox, oz, cancelled);
+    if (!heightMap) { out.canceled = true; return; }
+    const float* heights = heightMap->h.data();
+
+    // Whole-chunk shortcuts from this column's height range: the same conservative tests as above.
+    if (shortcuts) {
+        if (oy > heightMap->hi + P.overhang && !overlapsIslands(oy, scTop)) return;      // all empty
+        if (scTop < heightMap->lo - P.overhang - P.caveDepth) {                         // all solid
+            std::fill(out.cell, out.cell + BRICKS_PER_SC, CELL_SOLID);
+            out.solid_bricks = BRICKS_PER_SC;
+            return;
+        }
     }
 
     const uint32_t bd = P.bd;
@@ -476,7 +611,7 @@ void BuildSuperChunk(int64_t sx, int64_t sy, int64_t sz, int cascade, int lod, S
             // Column footprint of this brick.
             double hMin = 1e30, hMax = -1e30;
             for (uint32_t dz = 0; dz < bd; ++dz) {
-                const float* row = heights.data() + static_cast<size_t>(lbz * bd + dz) * P.res + lbx * bd;
+                const float* row = heights + static_cast<size_t>(lbz * bd + dz) * P.res + lbx * bd;
                 for (uint32_t dx = 0; dx < bd; ++dx) {
                     hMin = std::min(hMin, static_cast<double>(row[dx]));
                     hMax = std::max(hMax, static_cast<double>(row[dx]));
@@ -515,11 +650,11 @@ void BuildSuperChunk(int64_t sx, int64_t sy, int64_t sz, int cascade, int lod, S
 
                 if (useOverhang)
                     FillTwoOctaveLattice(latOverhang, scratch, bx0, by0, bz0, spacing, cells,
-                                         56.0, 56.0, kSeedOverhang, 0.75, 22.0, 22.0, kSeedOverhang + 1u, 0.35);
+                                         24.0 * kWorldScale, 24.0 * kWorldScale, kSeedOverhang, 0.75, 9.0 * kWorldScale, 9.0 * kWorldScale, kSeedOverhang + 1u, 0.35);
                 if (useCave) {
-                    FillOneOctaveLattice(latTunnelA, scratch, bx0, by0, bz0, spacing, cells, 150.0, 110.0, kSeedTunnelA);
-                    FillOneOctaveLattice(latTunnelB, scratch, bx0, by0, bz0, spacing, cells, 150.0, 110.0, kSeedTunnelB);
-                    FillOneOctaveLattice(latCavern, scratch, bx0, by0, bz0, spacing, cells, 260.0, 160.0, kSeedCavern);
+                    FillOneOctaveLattice(latTunnelA, scratch, bx0, by0, bz0, spacing, cells, 150.0 * kWorldScale, 110.0 * kWorldScale, kSeedTunnelA);
+                    FillOneOctaveLattice(latTunnelB, scratch, bx0, by0, bz0, spacing, cells, 150.0 * kWorldScale, 110.0 * kWorldScale, kSeedTunnelB);
+                    FillOneOctaveLattice(latCavern, scratch, bx0, by0, bz0, spacing, cells, 260.0 * kWorldScale, 160.0 * kWorldScale, kSeedCavern);
                     if (shortcuts) {
                         // Interpolated values stay inside the node range: when no value can reach a tunnel
                         // (both fields near zero) or a cavern, no voxel of this brick is carved.
@@ -533,7 +668,7 @@ void BuildSuperChunk(int64_t sx, int64_t sy, int64_t sz, int cascade, int lod, S
                 }
                 if (useIsland) {
                     FillTwoOctaveLattice(latIsland, scratch, bx0, by0, bz0, spacing, cells,
-                                         240.0, 90.0, kSeedIsland, 0.8, 80.0, 40.0, kSeedIsland + 1u, 0.3);
+                                         240.0 * kWorldScale, 90.0 * kWorldScale, kSeedIsland, 0.8, 80.0 * kWorldScale, 40.0 * kWorldScale, kSeedIsland + 1u, 0.3);
                     // Island density = field - 0.15 - fall(y): when even the best case is not solid, skip it.
                     if (shortcuts && static_cast<double>(latIsland.hi) - 0.15 - MinIslandFall(yBot, yTop) < -1e-4)
                         useIsland = false;
@@ -545,7 +680,7 @@ void BuildSuperChunk(int64_t sx, int64_t sy, int64_t sz, int cascade, int lod, S
 
                 float rowS3[32], rowA[32], rowB[32], rowC[32], rowI[32];
                 for (uint32_t vz = 0; vz < bd; ++vz) {
-                    const float* hrow = heights.data() + static_cast<size_t>(lbz * bd + vz) * P.res + lbx * bd;
+                    const float* hrow = heights + static_cast<size_t>(lbz * bd + vz) * P.res + lbx * bd;
                     float hmin = hrow[0], hmax = hrow[0];
                     for (uint32_t vx = 1; vx < bd; ++vx) {
                         hmin = std::min(hmin, hrow[vx]);

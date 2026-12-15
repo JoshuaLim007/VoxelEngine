@@ -13,7 +13,8 @@
 // complete resident window of WORLD_SC_X x Y x Z SCs centred on the
 // camera, at 2^k scale: an SC is 256 * 2^k world units wide, a cell
 // (brick) 32 * 2^k.  Cascade 0 holds the finest detail around the camera;
-// every further cascade doubles the reach (cascade 9 reaches ~2M units).
+// every further cascade doubles the reach (cascade 9 reaches ~2M units = 210 km at
+// Terrain::WORLD_SCALE = 10 voxels per metre).
 // Each cascade's fixed GPU grid is a torus: an SC with key k lives in
 // physical slot (k mod window), so sliding a window never moves data.
 //
@@ -116,8 +117,9 @@ constexpr int    BOOTSTRAP_LOD           = 3;
 // back to them), so they are kept at this fixed, cheap level.
 constexpr int    COVERED_LOD             = 3;
 
-// Background worker threads for chunk generation.
-constexpr uint32_t MAX_WORKER_THREADS    = 4;
+// Background worker threads for chunk generation (they run below normal priority; the count is
+// also limited to the hardware threads minus four, which are left to the render and DF threads).
+constexpr uint32_t MAX_WORKER_THREADS    = 12;
 
 // Wall-clock budget of chunk integration per frame (at least one chunk is always integrated).
 constexpr double INTEGRATE_BUDGET_MS     = 3.0;
@@ -270,6 +272,13 @@ private:
         uint32_t* pin_lr_bits    = nullptr;
         uint8_t*  pin_sc_lod     = nullptr;
         uint8_t*  pin_sc_dist    = nullptr;
+        // Column tops (CascadeView::col_top), rebuilt by RebuildColumnTops whenever col_tops_dirty_.
+        int32_t*  d_col_top      = nullptr;
+        int32_t*  pin_col_top    = nullptr;
+        int32_t   content_top    = INT32_MAX;   // max over the columns (world cell row)
+        bool      col_tops_dirty = true;
+        std::vector<int32_t> sc_top;      // SC_TOTAL: world cell row above the highest non-empty cell (INT32_MIN: empty)
+
 
         // Per-cell occupancy and per-SC load state; protected by occ_mutex_ for the brief
         // snapshot the DF thread takes.
@@ -332,6 +341,8 @@ private:
     static bool AllocateCascade(Cascade& c);
     static void FreeCascade(Cascade& c);
     static void BuildSuperChunkDistance(const Cascade& c, uint8_t* out);
+    void RebuildColumnTops();
+    bool col_tops_dirty_ = true;
 
     // ---- LOD ----
     float ChunkDistance(const ChunkKey& key) const;        // camera -> nearest point of the SC
@@ -376,6 +387,12 @@ private:
     mutable std::mutex occ_mutex_;
 
     bool pinned_copy_pending_ = false;
+    cudaEvent_t pinned_copies_done_ = nullptr;   // recorded after the last batch of pinned-buffer copies
+    // Pinned staging for pool uploads (async, fenced by pinned_copies_done_); one frame's integration
+    // budget plus the largest possible chunk.
+    static constexpr uint32_t STAGING_WORDS = MAX_INTEGRATE_WORDS_PER_FRAME + BRICKS_PER_SC * (1u + Terrain::BrickDataWords(0));
+    uint32_t* pin_staging_ = nullptr;
+    uint32_t  staging_used_ = 0;
 
     // ---- Active build tracking + cancellation (worker + main thread) ----
     std::unordered_set<ChunkKey, ChunkKeyHash> building_;

@@ -9,9 +9,9 @@
 // The world is a function density(x, y, z) of int64 voxel coordinates:
 //   * 2D fBm height field (the base landscape)
 //   * 3D overhang noise displacing the surface
-//   * 3D tunnels + caverns below the surface (depth limited)
+//   * 3D tunnels + caverns in a shallow band below the surface
 //   * a layer of floating islands high above the ground
-//   * everything below CAVE_MAX_DEPTH under the surface is uniform bedrock
+//   * everything below the cave band (kCaveMaxDepth) under the surface is uniform bedrock
 //
 // A super-chunk (SC) is generated at a level of detail (LOD): every 32-unit
 // brick cell holds (32 >> lod)^3 voxels, so a voxel is 2^lod world units wide
@@ -37,6 +37,8 @@ constexpr uint32_t BRICKS_PER_SC  = SC_BRICK_DIM * SC_BRICK_DIM * SC_BRICK_DIM;
 constexpr int      MAX_LOD        = 4;    // brick dim 32 >> 4 = 2
 // Cascades scale the whole grid by 2^cascade (cell = 32 * 2^cascade world units).
 constexpr int      MAX_CASCADE_SHIFT = 20;
+// Landscape size in voxels per authoring unit (all generator lengths are multiplied by it).
+constexpr double   WORLD_SCALE = 10.0;
 
 // Per-cell state stored in the GPU cell index array.
 constexpr uint32_t CELL_EMPTY = 0xFFFFFFFFu;  // no voxels

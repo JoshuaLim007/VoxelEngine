@@ -13,17 +13,21 @@ class Renderer;
 struct CallbackData
 {
     Renderer *renderer;
-    PixelData *pixels;
-    int pitch = 0;
+    // OpenGL texture (GL_RGBA8, width x height, row 0 = top) shown after the callbacks return.
+    // The callback fills it on the GPU (e.g. through CUDA-OpenGL interop).
+    unsigned int texture = 0;
+    int width = 0, height = 0;
     double deltaTime;
 };
+// Presents a GPU texture in an SDL window through OpenGL (no CPU copy of the frame).
 class Renderer
 {
     bool closing = false;
     std::string title{};
     SDL_Window *window = nullptr;
-    SDL_Renderer *renderer = nullptr;
-    SDL_Texture *tex = nullptr;
+    SDL_GLContext context = nullptr;
+    unsigned int texture = 0;
+    int texWidth = 0, texHeight = 0;
     std::vector<std::function<void(const CallbackData &)>> callbacks;
     int w = 0, h = 0;
 	double lastFrameTime = 0.0;
@@ -32,6 +36,10 @@ class Renderer
     inline SDL_Window *GetWindow()
     {
         return window;
+    }
+    inline unsigned int GetTexture() const
+    {
+        return texture;
     }
     Renderer(std::string);
     void AddRenderEventCallback(std::function<void(const CallbackData &)>);

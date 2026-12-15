@@ -50,6 +50,10 @@ namespace GPUDDA
 			void* m_buffers[2] = { nullptr, nullptr };
 			size_t m_bytes = 0;
 		};
+
+		// Writes a BGRA8888 image into an RGBA8 surface (e.g. a CUDA-mapped OpenGL texture).
+		void PresentToSurface(const void* bgra, cudaSurfaceObject_t surface, uint32_t width, uint32_t height,
+			cudaStream_t stream = 0);
 	}
 }
 #endif

@@ -1,6 +1,7 @@
 #include "Renderer.cuh"
 #include "cuda_noise.cuh"
 #include "helper_math.h"
+#include "TerrainGenerator.h"
 #include <cmath>
 
 using namespace GPUDDA;
@@ -30,6 +31,7 @@ RenderParams hFrameInfo = RenderParams(make_uint2(0, 0), 0, 90, make_float2(10, 
 DEVICE_VARIABLE(RenderParams, dFrameInfo)
 DEVICE_VARIABLE(GPUDDA::Graphics::Environment, g_env)
 DEVICE_VARIABLE(GPUDDA::CascadeTable, g_cascades)
+DEVICE_VARIABLE(int, g_debugView)
 
 // Steps allowed per cascade for camera rays / shadow rays.
 constexpr int kPrimarySteps = 640;
@@ -206,39 +208,144 @@ __device__ float3 skyColor(float3 rayDir)
 	return c;
 }
 
-// Shading of a hit found in `cascade`; posRel / the returned shadow ray are relative to the
-// camera in world units.  Shadow rays start in the hit's own cascade and only go outward.
-__device__ float3 shadeWorld(float3 normal, float3 posRel, int cascade)
+// Shadow of one voxel found in `cascade`, derived only from the voxel (centre, normal, size), never
+// from where a pixel's ray hit it.  Positions are relative to the camera in world units.  Shadow rays
+// start in the hit's own cascade and only go outward.
+__device__ bool traceVoxelShadow(float3 normal, float3 centerRel, int cascade, float voxelSize, int& steps)
+{
+	steps = 0;
+	const float3 lightDir = g_env.LightDirection;
+	if (dot(normal, lightDir) <= 0.0f) return false;   // facing away: no direct light either way
+	// The shadow ray leaves from the first empty point above the voxel along its smooth normal
+	// (one voxel up clears the voxel itself; the stair-steps of a slope may need a little more).
+	// No empty point nearby means the voxel sits in a crevice: it is in shadow.
+	const CascadeView& view = g_cascades.view[cascade];
+	const float inv = 1.0f / view.scale;
+	for (int i = 0; i < 4; ++i)
+	{
+		const float3 p = centerRel + normal * (voxelSize * (1.0f + 0.5f * (float)i));
+		const float3 u = make_float3(view.origin.x + p.x * inv, view.origin.y + p.y * inv, view.origin.z + p.z * inv);
+		if (VoxelSolidAt(g_cascades, cascade, u)) continue;
+		float3 shadowNormal, shadowHit;
+		TraceStatAdd(STAT_SHADOW_RAYS, 1);
+		return RaytraceWorld(g_cascades, cascade, p, lightDir, kShadowSteps, steps, shadowNormal, shadowHit);
+	}
+	return true;
+}
+
+// Lighting of one voxel (its normal, centre and shadow); only the specular term depends on the view.
+__device__ float3 shadeWorld(float3 normal, float3 centerRel, bool inShadow)
 {
 	float3 lightDir = g_env.LightDirection;
 	const float ndotl = fmaxf(dot(normal, lightDir), 0.0f);
-	bool inShadow = false;
-	if (ndotl > 0.0f)
-	{
-		// The bias grows with the cascade (voxels are 2^cascade bigger); it must stay
-		// well above the float spacing at the hit distance, which scales the same way.
-		const float bias = 0.02f * g_cascades.view[cascade].scale;
-		const float3 shadowOrigin = posRel + normal * bias;
-		float3 shadowNormal, shadowHit;
-		int steps = 0;
-		inShadow = RaytraceWorld(g_cascades, cascade, shadowOrigin, lightDir, kShadowSteps, steps, shadowNormal, shadowHit);
-	}
-
 	float3 color = ndotl * (inShadow ? 0.0f : 1.0f) * g_env.LightColor;
 	color += g_env.AmbientColor * lerp(0.45f, 1.0f, dot(normal, make_float3(0.0f, 1.0f, 0.0f)) * 0.5f + 0.5f);
 
 	if (!inShadow)
 	{
-		const float dist2 = dot(posRel, posRel);
+		const float dist2 = dot(centerRel, centerRel);
 		if (dist2 > 1e-8f)
 		{
-			float3 viewDir = posRel * (-rsqrtf(dist2));
+			float3 viewDir = centerRel * (-rsqrtf(dist2));
 			float3 reflectDir = reflect(-lightDir, normal);
-			float spec = powf(fmaxf(dot(viewDir, reflectDir), 0.0f), 32.0f) * 8.0f;
+			float spec = powf(fmaxf(dot(viewDir, reflectDir), 0.0f), 32.0f) * 0.4f;   // terrain is matte
 			color += spec * g_env.LightColor;
 		}
 	}
 	return color;
+}
+
+// ---------------------------------------------------------------------------
+// Per-voxel shading cache.  The smoothed normal and the shadow of a voxel do not depend on the view,
+// so they are computed once per voxel instead of once per pixel per frame.  One 64-bit word per
+// entry (single-copy atomic load/store, so a reader never sees half of another thread's entry):
+//   tag (32) | octahedral normal (2 x 12) | shadow (1) | stamp (7, frame number mod 128)
+// Entries expire after 49-112 frames, so normals and shadows pick up chunks that streamed in or changed
+// LOD since.  The lifetime depends on the voxel's 16^3 region: refreshes then come in screen-space patches
+// (a warp pays for the slow path only if one of its pixels misses, so scattered misses would make almost
+// every warp slow) and are spread evenly over the frames instead of coming in waves.  Lookups probe the 4 entries of one aligned group.
+// ---------------------------------------------------------------------------
+constexpr uint32_t kShadeCacheLog2 = 24;                     // 16M entries, 128 MB
+constexpr uint32_t kShadeCacheMask = (1u << kShadeCacheLog2) - 1u;
+uint64_t* hShadeCache = nullptr;
+DEVICE_VARIABLE(uint64_t*, g_shadeCache)
+
+__device__ __forceinline__ uint64_t mix64(uint64_t h)
+{
+	h ^= h >> 33; h *= 0xff51afd7ed558ccdull;
+	h ^= h >> 33; h *= 0xc4ceb9fe1a85ec53ull;
+	h ^= h >> 33;
+	return h;
+}
+
+__device__ __forceinline__ uint64_t shadeKey(int64_t ix, int64_t iy, int64_t iz, int cascade, int lod)
+{
+	uint64_t h = mix64((uint64_t)ix * 0x9E3779B97F4A7C15ull + (uint64_t)(cascade * 8 + lod));
+	h = mix64(h ^ ((uint64_t)iy * 0xC2B2AE3D27D4EB4Full));
+	return mix64(h ^ ((uint64_t)iz * 0x165667B19E3779F9ull));
+}
+
+__device__ __forceinline__ uint32_t octEncode(float3 n)
+{
+	const float s = 1.0f / (fabsf(n.x) + fabsf(n.y) + fabsf(n.z));
+	float u = n.x * s, v = n.z * s;
+	if (n.y < 0.0f)
+	{
+		const float uu = (1.0f - fabsf(v)) * (u >= 0.0f ? 1.0f : -1.0f);
+		v = (1.0f - fabsf(u)) * (v >= 0.0f ? 1.0f : -1.0f);
+		u = uu;
+	}
+	const uint32_t qu = (uint32_t)__float2int_rn((u * 0.5f + 0.5f) * 4095.0f);
+	const uint32_t qv = (uint32_t)__float2int_rn((v * 0.5f + 0.5f) * 4095.0f);
+	return (qu << 12) | qv;
+}
+
+__device__ __forceinline__ float3 octDecode(uint32_t e)
+{
+	float u = (float)(e >> 12) * (2.0f / 4095.0f) - 1.0f;
+	float v = (float)(e & 4095u) * (2.0f / 4095.0f) - 1.0f;
+	const float y = 1.0f - fabsf(u) - fabsf(v);
+	if (y < 0.0f)
+	{
+		const float uu = (1.0f - fabsf(v)) * (u >= 0.0f ? 1.0f : -1.0f);
+		v = (1.0f - fabsf(u)) * (v >= 0.0f ? 1.0f : -1.0f);
+		u = uu;
+	}
+	return normalize(make_float3(u, y, v));
+}
+
+// Looks the voxel up; on a hit returns true with its normal and shadow.  `slot` receives the entry
+// a miss should overwrite (same tag, empty, expired, else the oldest of the group).
+__device__ bool shadeCacheFind(uint64_t key, uint32_t stamp, float3& normal, bool& inShadow, uint64_t*& slot)
+{
+	uint64_t* group = g_shadeCache + ((uint32_t)key & kShadeCacheMask & ~3u);
+	const uint32_t tag = (uint32_t)(key >> 32) | 1u;
+	constexpr uint32_t maxAge = 112u;                         // frames
+	uint32_t worstAge = 0;
+	slot = group;
+	for (int i = 0; i < 4; ++i)
+	{
+		const uint64_t e = group[i];
+		const uint32_t age = (stamp - (uint32_t)(e & 127u)) & 127u;
+		if ((uint32_t)(e >> 32) == tag)
+		{
+			slot = group + i;
+			if (age >= maxAge) return false;
+			normal = octDecode((uint32_t)(e >> 8) & 0xFFFFFFu);
+			inShadow = (e & 128u) != 0;
+			return true;
+		}
+		const uint32_t score = e == 0 ? 1000u : age;           // empty entries first, then the oldest
+		if (score > worstAge) { worstAge = score; slot = group + i; }
+	}
+	return false;
+}
+
+__device__ __forceinline__ void shadeCacheStore(uint64_t* slot, uint64_t key, uint32_t stamp, uint32_t jitter, float3 normal, bool inShadow)
+{
+	const uint32_t tag = (uint32_t)(key >> 32) | 1u;
+	// Stored as if jitter (0-63) frames old.
+	*slot = ((uint64_t)tag << 32) | ((uint64_t)octEncode(normal) << 8) | (inShadow ? 128u : 0u) | ((stamp - jitter) & 127u);
 }
 
 __device__ float3 Tonemap(float3 color)
@@ -250,11 +357,38 @@ __device__ float3 Tonemap(float3 color)
 	return tonemappedColor;
 }
 
-DEVICE_VARIABLE(int, g_debugView)
 
-// Exponential distance fog (aerial perspective): ~5% at 4k units, ~70% at 100k, opaque by 300k.
-constexpr float kFogDensity = 1.2e-5f;
+// Aerial perspective: exponential height fog, defined in metres (world units / WORLD_SCALE).
+// Density at sea level and its scale height: from the ~500 m lowlands ~50% at 25 km, ~95% at 100 km,
+// thinner over the peaks.
+constexpr float kFogDensityPerMetre = 4.0e-5f;
+constexpr float kFogScaleHeightMetres = 1500.0f;
 
+// Fog amount along a ray of `dist` world units from the camera at altitude camY to a point dy higher.
+__device__ float heightFog(double camY, float dy, float dist)
+{
+	const float invScale = (float)(1.0 / Terrain::WORLD_SCALE);
+	const float y0 = fmaxf((float)camY * invScale, -5000.0f);
+	const float k = dy * invScale / kFogScaleHeightMetres;
+	// Mean density along the ray: integral of exp(-y/H) over the segment, divided by its length.
+	const float g = fabsf(k) > 1e-4f ? (1.0f - expf(-k)) / k : 1.0f - 0.5f * k;
+	const float tau = kFogDensityPerMetre * expf(-y0 / kFogScaleHeightMetres) * g * dist * invScale;
+	return 1.0f - expf(-tau);
+}
+
+// Debug views (SetDebugView): shaded, LOD tint, step heatmaps, normals.
+enum DebugViewMode { DEBUG_OFF = 0, DEBUG_LOD = 1, DEBUG_HEAT_PRIMARY = 2, DEBUG_HEAT_SHADING = 3, DEBUG_NORMALS = 4 };
+
+// Heatmap of a step count on a log scale: black (0) - blue (8) - green (32) - yellow (128) - red (512+).
+__device__ float3 heatColor(int steps)
+{
+	const float t = fminf(log2f(1.0f + (float)steps) / 9.0f, 1.0f);
+	const float3 k[5] = { make_float3(0.0f, 0.0f, 0.0f), make_float3(0.1f, 0.2f, 0.9f), make_float3(0.1f, 0.8f, 0.3f),
+	                      make_float3(0.95f, 0.9f, 0.1f), make_float3(0.95f, 0.1f, 0.05f) };
+	const float s = t * 4.0f;
+	const int i = min((int)s, 3);
+	return lerp(k[i], k[i + 1], s - (float)i);
+}
 // Tint by total LOD (cascade + chunk LOD) for the debug view: one hue per voxel-size doubling.
 __device__ float3 lodTint(int totalLod)
 {
@@ -266,17 +400,81 @@ __device__ float3 lodTint(int totalLod)
 	return lerp(make_float3(1.0f, 1.0f, 1.0f), c, 0.7f);
 }
 
-// Procedural albedo from world height and slope (no stored materials yet).
-__device__ float3 terrainAlbedo(float worldY, float3 normal)
+__device__ uint32_t hashVoxel(int64_t x, int64_t y, int64_t z)
+{
+	uint64_t h = (uint64_t)x * 0x9E3779B97F4A7C15ull;
+	h ^= (uint64_t)y * 0xC2B2AE3D27D4EB4Full + (h >> 29);
+	h ^= (uint64_t)z * 0x165667B19E3779F9ull + (h >> 31);
+	h *= 0xff51afd7ed558ccdull;
+	h ^= h >> 33;
+	return (uint32_t)h;
+}
+
+__device__ float smooth01(float a, float b, float v)
+{
+	const float t = fminf(fmaxf((v - a) / (b - a), 0.0f), 1.0f);
+	return t * t * (3.0f - 2.0f * t);
+}
+
+// Smooth value noise in [0, 1] on a 2D lattice with `cell` metres per cell (absolute world position).
+__device__ float valueNoise2(double xm, double zm, double cell, int64_t seed)
+{
+	const double fx = floor(xm / cell), fz = floor(zm / cell);
+	const float tx = (float)(xm / cell - fx), tz = (float)(zm / cell - fz);
+	const float u = tx * tx * (3.0f - 2.0f * tx), v = tz * tz * (3.0f - 2.0f * tz);
+	const int64_t ix = (int64_t)fx, iz = (int64_t)fz;
+	auto h = [&](int64_t dx, int64_t dz) { return (float)(hashVoxel(ix + dx, seed, iz + dz) & 0xFFFFu) * (1.0f / 65535.0f); };
+	return lerp(lerp(h(0, 0), h(1, 0), u), lerp(h(0, 1), h(1, 1), u), v);
+}
+
+// Terrain material from altitude (metres), slope (normal.y) and two patch noises (metres-scale and
+// tens-of-metres-scale, both in [0, 1]).  Lush lowland grass dries out with height, rock takes over
+// steep slopes and above the tree line, snow settles on gentle slopes high up.
+__device__ float3 terrainAlbedo(float altM, float3 normal, float patchSmall, float patchLarge)
 {
 	const float up = fmaxf(normal.y, 0.0f);
-	float3 rock = make_float3(0.46f, 0.42f, 0.38f);
-	float3 grass = make_float3(0.24f, 0.46f, 0.16f);
-	float3 snow = make_float3(0.92f, 0.94f, 0.98f);
-	float t = fminf(fmaxf((up - 0.55f) / 0.25f, 0.0f), 1.0f);
-	float3 c = lerp(rock, grass, t);
-	const float s = fminf(fmaxf((worldY - 380.0f) / 90.0f, 0.0f), 1.0f) * fminf(fmaxf((up - 0.4f) / 0.3f, 0.0f), 1.0f);
-	return lerp(c, snow, s);
+	const float3 lush = make_float3(0.17f, 0.36f, 0.10f);
+	const float3 dry = make_float3(0.40f, 0.42f, 0.18f);
+	const float3 rockLight = make_float3(0.44f, 0.41f, 0.37f);
+	const float3 rockDark = make_float3(0.28f, 0.26f, 0.25f);
+	const float3 snow = make_float3(0.90f, 0.92f, 0.96f);
+
+	const float3 grass = lerp(lush, dry, fminf(fmaxf(smooth01(150.0f, 750.0f, altM) * 0.8f + (patchLarge - 0.5f) * 0.6f, 0.0f), 1.0f));
+	const float3 rock = lerp(rockLight, rockDark, patchSmall);
+	const float treeLine = 800.0f + (patchLarge - 0.5f) * 250.0f;
+	const float grassW = smooth01(0.62f, 0.82f, up) * (1.0f - smooth01(treeLine, treeLine + 250.0f, altM));
+	const float3 c = lerp(rock, grass, grassW);
+
+	const float snowLine = 1150.0f + (patchLarge - 0.5f) * 200.0f;
+	const float snowW = smooth01(snowLine, snowLine + 150.0f, altM) * smooth01(0.45f, 0.7f, up);
+	return lerp(c, snow, snowW);
+}
+
+// Colour of the hit voxel: depends only on the voxel (absolute grid cell, its smoothed normal), never
+// on where inside it or on which face the ray hit.  The random per-voxel tint fades out once a voxel
+// is smaller than a pixel.
+// Colour of a voxel: depends only on the voxel (absolute grid cell (ix, iy, iz) of edge vs, smoothed
+// normal), never on where inside it or on which face the ray hit.  The random per-voxel tint fades
+// out once a voxel is smaller than a pixel.
+__device__ float3 voxelAlbedo(int64_t ix, int64_t iy, int64_t iz, double vs, float3 voxelNormal, float dist)
+{
+	const double invScale = 1.0 / Terrain::WORLD_SCALE;   // world units -> metres
+	const double xm = (ix + 0.5) * vs * invScale, zm = (iz + 0.5) * vs * invScale;
+	const float altM = (float)((iy + 0.5) * vs * invScale);
+	const float patchSmall = 0.6f * valueNoise2(xm, zm, 3.0, 11) + 0.4f * valueNoise2(xm, zm, 1.2, 12);
+	const float patchLarge = 0.65f * valueNoise2(xm, zm, 40.0, 13) + 0.35f * valueNoise2(xm, zm, 12.0, 14);
+	float3 albedo = terrainAlbedo(altM, voxelNormal, patchSmall, patchLarge);
+
+	const uint32_t h = hashVoxel(ix, iy, iz);
+	const float j0 = (float)(h & 0xFFu) * (1.0f / 255.0f) - 0.5f;
+	const float j1 = (float)((h >> 8) & 0xFFu) * (1.0f / 255.0f) - 0.5f;
+	const float j2 = (float)((h >> 16) & 0xFFu) * (1.0f / 255.0f) - 0.5f;
+	const float focal = (float)dFrameInfo.Resolution.y * 0.5f / tanf(dFrameInfo.Fov * (0.5f * 3.14159265f / 180.0f));
+	const float pixels = (float)vs * focal / fmaxf(dist, 1e-3f);
+	const float amp = fminf(pixels, 1.0f);
+	return albedo * make_float3(1.0f + amp * (0.22f * j0 + 0.06f * j1),
+	                            1.0f + amp * (0.22f * j0 + 0.06f * j2),
+	                            1.0f + amp * (0.22f * j0 - 0.06f * j1));
 }
 
 __global__ void screenDispatch(float3 origin, float3 camera_fwd, float3 camera_up, float3 camera_right,
@@ -363,7 +561,7 @@ __global__ void screenDispatch(float3 origin, float3 camera_fwd, float3 camera_u
 // Cascade kernel: camera-relative rays through the nested cascades (finest first)
 // ---------------------------------------------------------------------------
 __global__ void screenDispatchCascades(float3 camera_fwd, float3 camera_up, float3 camera_right,
-	void* screen_texture, float camWorldY)
+	void* screen_texture, double3 camWorld)
 {
 	int x = blockIdx.x * blockDim.x + threadIdx.x;
 	int y = blockIdx.y * blockDim.y + threadIdx.y;
@@ -383,20 +581,98 @@ __global__ void screenDispatchCascades(float3 camera_fwd, float3 camera_up, floa
 	float3 normal, hitRel;
 	int    hitLod = 0, hitCascade = 0;
 	const bool hit = RaytraceWorld(g_cascades, 0, make_float3(0.0f, 0.0f, 0.0f), ray_dir, kPrimarySteps,
-		steps, normal, hitRel, &hitLod, &hitCascade);
-	normal = -normal;
+		steps, normal, hitRel, &hitLod, &hitCascade, /*solidHandOverIsHit=*/true);
+	const float3 faceNormal = -normal;
+	TraceStatAdd(STAT_PRIMARY_RAYS, 1);
+	TraceStatAdd(STAT_PRIMARY_STEPS, steps);
+	if (g_debugView == 9) { setPixelColor(screen_texture, screen_width, screen_height, x, y, hit ? make_float3(0.5f, 0.5f, 0.5f) : skyColor(ray_dir)); return; } // TMPEXP
+	if (!hit && g_debugView == DEBUG_HEAT_PRIMARY)
+	{
+		setPixelColor(screen_texture, screen_width, screen_height, x, y, heatColor(steps));
+		return;
+	}
 
 	if (hit)
 	{
-		const float dist = length(hitRel);
-		const float worldY = camWorldY + hitRel.y;
-		float3 albedo = terrainAlbedo(worldY, normal);
-		if (g_debugView == 1)
+		// Every pixel of a voxel gets the same normal, colour, lighting, shadow and fog: all of them
+		// come from the voxel (its centre, smoothed normal and size), not from the pixel's hit point.
+		// The view-independent part (normal, shadow) is cached per voxel across frames.
+		float3 voxelCenter, gridCentre;
+		float voxelSize;
+		VoxelCentre(g_cascades, hitCascade, hitLod, hitRel, faceNormal, voxelCenter, gridCentre, voxelSize);
+		// Absolute voxel index at this voxel size (exact integers, stable as the cascade window slides).
+		const double vs = (double)voxelSize;
+		const CascadeView& hitView = g_cascades.view[hitCascade];
+		const float invVsU = 1.0f / (float)(1 << hitLod);
+		const int64_t ix = (hitView.grid_base[0] >> hitLod) + (int64_t)floorf(gridCentre.x * invVsU);
+		const int64_t iy = (hitView.grid_base[1] >> hitLod) + (int64_t)floorf(gridCentre.y * invVsU);
+		const int64_t iz = (hitView.grid_base[2] >> hitLod) + (int64_t)floorf(gridCentre.z * invVsU);
+
+		float3 voxelNormal;
+		bool inShadow;
+		uint64_t* slot;
+		const uint64_t key = shadeKey(ix, iy, iz, hitCascade, hitLod);
+		const uint32_t stamp = dFrameInfo.FrameNumber & 127u;
+		int shadeWork = 0;   // shadow steps + neighbourhood samples of a cache miss (heatmap / stats)
+		if (!shadeCacheFind(key, stamp, voxelNormal, inShadow, slot))
+		{
+			// A neighbourhood that reached chunks without data yet will change once they stream in, and a
+			// face-normal fallback depends on the pixel's hit face: neither is cached.
+			const int normalState = VoxelNormal(g_cascades, hitCascade, hitLod, gridCentre, voxelNormal);
+			const int normalKind = normalState & 3;
+			float3 shadeCentre = voxelCenter;
+			bool cacheable = normalKind == 1;
+			const float vsU = (float)(1 << hitLod);
+			// A visible voxel with solid ground right above it is a side face.  Next to a chunk border
+			// with a LOD or data seam (or with no usable gradient at all) it is not a real cliff but the
+			// small wall where two chunks of different detail meet, or a cut into the ground where a
+			// chunk without data falls back to a coarser cascade: shaded as a cliff it shows up as lines
+			// along the chunk grid.  It is shaded like the surface right above it instead.
+			const bool seamWall = (normalKind == 0 || (normalState & 4)) &&
+				VoxelSolidAt(g_cascades, hitCascade, make_float3(gridCentre.x, gridCentre.y + vsU, gridCentre.z));
+			if (seamWall)
+			{
+				for (int i = 2; i <= 16; ++i)
+				{
+					const float3 above = make_float3(gridCentre.x, gridCentre.y + (float)i * vsU, gridCentre.z);
+					if (VoxelSolidAt(g_cascades, hitCascade, above)) continue;
+					const float3 top = make_float3(gridCentre.x, above.y - vsU, gridCentre.z);
+					if ((VoxelNormal(g_cascades, hitCascade, hitLod, top, voxelNormal) & 3) != 0)
+						shadeCentre = voxelCenter + make_float3(0.0f, (float)(i - 1) * voxelSize, 0.0f);
+					break;
+				}
+				if (shadeCentre.y == voxelCenter.y) voxelNormal = make_float3(0.0f, 1.0f, 0.0f);
+				cacheable = false;
+			}
+			else if (normalKind == 0)
+			{
+				voxelNormal = faceNormal;
+				cacheable = false;
+			}
+			int shadowSteps = 0;
+			inShadow = traceVoxelShadow(voxelNormal, shadeCentre, hitCascade, voxelSize, shadowSteps);
+			shadeWork = shadowSteps + 124;
+			TraceStatAdd(STAT_CACHE_MISSES, 1);
+			TraceStatAdd(STAT_SHADOW_STEPS, shadowSteps);
+			const uint32_t jitter = (uint32_t)(shadeKey(ix >> 4, iy >> 4, iz >> 4, hitCascade, hitLod) >> 58);
+			if (cacheable) shadeCacheStore(slot, key, stamp, jitter, voxelNormal, inShadow);
+		}
+
+		const float dist = length(voxelCenter);
+		if (g_debugView >= DEBUG_HEAT_PRIMARY)
+		{
+			const float3 c = g_debugView == DEBUG_NORMALS ? voxelNormal * 0.5f + make_float3(0.5f, 0.5f, 0.5f)
+			               : heatColor(g_debugView == DEBUG_HEAT_PRIMARY ? steps : shadeWork);
+			setPixelColor(screen_texture, screen_width, screen_height, x, y, c);
+			return;
+		}
+		float3 albedo = voxelAlbedo(ix, iy, iz, vs, voxelNormal, dist);
+		if (g_debugView == DEBUG_LOD)
 			albedo = lodTint(hitLod + hitCascade);
-		float3 color = shadeWorld(normal, hitRel, hitCascade) * albedo * 1.4f;
+		float3 color = shadeWorld(voxelNormal, voxelCenter, inShadow) * albedo * 1.4f;
 		color = Tonemap(color);
-		const float fog = 1.0f - expf(-dist * kFogDensity);
-		color = lerp(color, skyColor(ray_dir), fog);
+		const float fog = heightFog(camWorld.y, voxelCenter.y, dist);
+		color = lerp(color, skyColor(voxelCenter * (1.0f / fmaxf(dist, 1e-6f))), fog);
 		setPixelColor(screen_texture, screen_width, screen_height, x, y, make_float3(color.x, color.y, color.z));
 	}
 	else
@@ -406,10 +682,16 @@ __global__ void screenDispatchCascades(float3 camera_fwd, float3 camera_up, floa
 }
 
 void Graphics::RenderScreenCascades(const CascadeTable& table, uint32_t screen_width, uint32_t screen_height,
-	void* d_screen_texture, double camera_world_y,
+	void* d_screen_texture, double3 camera_world,
 	float3 camera_fwd, float3 camera_up, float3 camera_right)
 {
 	hFrameInfo.Resolution = make_uint2(screen_width, screen_height);
+	if (!hShadeCache)
+	{
+		CUDA_SAFE_CALL(cudaMalloc(&hShadeCache, sizeof(uint64_t) << kShadeCacheLog2));
+		CUDA_SAFE_CALL(cudaMemset(hShadeCache, 0, sizeof(uint64_t) << kShadeCacheLog2));
+		GetGlobalRegistry().set("g_shadeCache", hShadeCache);
+	}
 	GetGlobalRegistry().set("g_cascades", table);
 	GetGlobalRegistry().set("dFrameInfo", hFrameInfo);
 
@@ -422,7 +704,7 @@ void Graphics::RenderScreenCascades(const CascadeTable& table, uint32_t screen_w
 	hFrameInfo.FrameNumber++;
 
 	screenDispatchCascades<<<numBlocks, blockSize>>>(
-		camera_fwd, camera_up, camera_right, d_screen_texture, static_cast<float>(camera_world_y));
+		camera_fwd, camera_up, camera_right, d_screen_texture, camera_world);
 }
 
 void Graphics::SetDebugView(int mode)
@@ -430,9 +712,30 @@ void Graphics::SetDebugView(int mode)
 	GetGlobalRegistry().set("g_debugView", mode);
 }
 
+void Graphics::SetTraceStats(bool enabled)
+{
+	GetGlobalRegistry().set("g_traceStatsOn", enabled ? 1 : 0);
+}
+
+void Graphics::ResetTraceStats()
+{
+	static const unsigned long long zero[TRACE_STAT_STRIPES * STAT_COUNT] = {};
+	CUDA_SAFE_CALL(cudaMemcpyToSymbol(g_traceStats, zero, sizeof(zero)));
+}
+
+void Graphics::ReadTraceStats(unsigned long long out[STAT_COUNT])
+{
+	static unsigned long long all[TRACE_STAT_STRIPES * STAT_COUNT];
+	CUDA_SAFE_CALL(cudaMemcpyFromSymbol(all, g_traceStats, sizeof(all)));
+	for (int s = 0; s < STAT_COUNT; ++s) out[s] = 0;
+	for (int i = 0; i < TRACE_STAT_STRIPES * STAT_COUNT; ++i) out[i % STAT_COUNT] += all[i];
+}
+
 void Graphics::SetEnvironment(const Environment& env_v)
 {
 	GetGlobalRegistry().set("g_env", env_v);
+	// Cached shadows (and the normals stored with them) belong to the old light.
+	if (hShadeCache) CUDA_SAFE_CALL(cudaMemset(hShadeCache, 0, sizeof(uint64_t) << kShadeCacheLog2));
 }
 
 void Graphics::SetFOV(float fov)
