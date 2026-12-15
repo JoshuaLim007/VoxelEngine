@@ -730,16 +730,46 @@ __device__ unsigned long long g_traceStats[TRACE_STAT_STRIPES * STAT_COUNT];
 DEVICE_VARIABLE(int, g_traceStatsOn)
 
 
+// One axis of ReenterGrid. tMax is absolute (time from the ray origin), matching the outer DDA.
+// SetupGridCell's value is relative to the point at `t`; adding `t` makes it absolute.
+// A point that lands exactly on a plane while traveling negative belongs to the cell it is
+// entering. floor() alone keeps the cell being left, whose min face then has a zero crossing
+// time, and the brick walk starts outside that brick (voxel -1) and drops it. Rays that stay
+// on a chunk plane — the camera is sitting on that plane — then never hit the column.
+__device__ __forceinline__ void ReenterAxis(float origin, float dir, float t, int& cell, float& tMax)
+{
+    SetupGridCell(origin + t * dir, dir, cell, tMax);
+    if (dir != 0.0f)
+    {
+        tMax += t;
+        // Rounding can put the crossing slightly behind t, which steps out of the cell immediately.
+        if (!(tMax > t))
+            tMax = nextafterf(t, FLT_INF);
+    }
+}
+
 // Puts the outer DDA at ray parameter t: the cell containing the point and its next boundary crossings.
 __device__ __forceinline__ void ReenterGrid(float t, float ox, float oy, float oz, float dx, float dy, float dz,
     int& cx, int& cy, int& cz, float& tmx, float& tmy, float& tmz)
 {
-    cx = (int)floorf(ox + t * dx);
-    cy = (int)floorf(oy + t * dy);
-    cz = (int)floorf(oz + t * dz);
-    tmx = dx != 0.0f ? ((float)(cx + (dx > 0.0f)) - ox) / dx : FLT_INF;
-    tmy = dy != 0.0f ? ((float)(cy + (dy > 0.0f)) - oy) / dy : FLT_INF;
-    tmz = dz != 0.0f ? ((float)(cz + (dz > 0.0f)) - oz) / dz : FLT_INF;
+    ReenterAxis(ox, dx, t, cx, tmx);
+    ReenterAxis(oy, dy, t, cy, tmy);
+    ReenterAxis(oz, dz, t, cz, tmz);
+}
+
+// Voxel index of a brick-local coordinate that has already been clamped into [0, bd).
+// SetupGridCell steps off the min face when the coordinate is 0 and the axis travels negative,
+// which is outside the brick, so the walk exits before testing anything. The face belongs to
+// voxel 0 (or the last voxel on the max face). tMax is one voxel of travel: the entry time
+// (tMax - tDelta) stays 0, and a ray grazing the chunk plane reaches the ground along the
+// other axes before this one steps off the face.
+__device__ __forceinline__ void SetupBrickAxis(float localPos, float dir, int bd, int& voxel, float& tMax)
+{
+    SetupGridCell(localPos, dir, voxel, tMax);
+    if ((unsigned)voxel < (unsigned)bd)
+        return;
+    voxel = voxel < 0 ? 0 : bd - 1;
+    tMax = dir != 0.0f ? fabsf(1.0f / dir) : FLT_INF;
 }
 
 __device__ bool RaytraceCascadeImpl(int maxSteps, float3 origin, float3 ray,
@@ -1052,8 +1082,11 @@ __device__ bool RaytraceCascadeImpl(int maxSteps, float3 origin, float3 ray,
                     boundsEntryT = (boundsEntry.y - oy) / dy;
                 else if (dz != 0.0f)
                     boundsEntryT = (boundsEntry.z - oz) / dz;
-                if (boundsEntryT > 0.0f)
-                    tEntry = fmaxf(tEntry, boundsEntryT);
+                // A near-zero dominant component turns a tiny intersection error into a t that
+                // is past this cell, and the brick is then skipped entirely. Keep the advance
+                // inside the cell the outer DDA is visiting.
+                if (boundsEntryT > tEntry && boundsEntryT <= tExit)
+                    tEntry = boundsEntryT;
 
                 // ---- Brick-local ray start in [0, bd) ----
                 float blx = (ox + tEntry * dx - (float)cx) * fbd;
@@ -1065,9 +1098,9 @@ __device__ bool RaytraceCascadeImpl(int maxSteps, float3 origin, float3 ray,
 
                 int bx, by, bz;
                 float itmx, itmy, itmz;
-                SetupGridCell(blx, dx * fbd, bx, itmx);
-                SetupGridCell(bly, dy * fbd, by, itmy);
-                SetupGridCell(blz, dz * fbd, bz, itmz);
+                SetupBrickAxis(blx, dx * fbd, bd, bx, itmx);
+                SetupBrickAxis(bly, dy * fbd, bd, by, itmy);
+                SetupBrickAxis(blz, dz * fbd, bd, bz, itmz);
 
                 // Inner tDelta: one brick cell = 1/bd outer cell = tdx/bd of t.
                 const float itdx = tdx * inv_bd;
