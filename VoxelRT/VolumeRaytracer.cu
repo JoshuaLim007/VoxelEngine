@@ -1118,6 +1118,8 @@ __device__ bool RaytraceCascadeImpl(int maxSteps, float3 origin, float3 ray,
                 bool skipRun = insideRun;
                 constexpr int maxInnerSteps = 512; // sanity limit to avoid infinite loops
                 int is = 0;
+                uint32_t cachedWord = 0;
+                int cachedWordIndex = -1;
                 for (; is < maxInnerSteps; ++is)
                 {
                     if ((unsigned)bx >= (unsigned)bd ||
@@ -1132,7 +1134,12 @@ __device__ bool RaytraceCascadeImpl(int maxSteps, float3 origin, float3 ray,
                         break;
 
                     const uint32_t vi = GetSampleIndex(bx, by, bz, bd, bd);
-                    const bool solidVoxel = ((brickData[vi >> 5] >> (vi & 31)) & 1u) != 0;
+                    const int wordIndex = (int)(vi >> 5);
+                    if (wordIndex != cachedWordIndex) {
+                        cachedWord = brickData[wordIndex];
+                        cachedWordIndex = wordIndex;
+                    }
+                    const bool solidVoxel = ((cachedWord >> (vi & 31)) & 1u) != 0;
                     const bool zeroNormal = innerNormal.x == 0.0f && innerNormal.y == 0.0f && innerNormal.z == 0.0f;
                     if (solidVoxel && !skipRun && !(ignoreInsideHit && zeroNormal))
                     {

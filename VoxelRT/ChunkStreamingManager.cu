@@ -38,7 +38,8 @@ void ParallelFor(size_t n, Fn&& fn) {
     if (n == 0) return;
     if (n == 1) { fn(0); return; }
     const unsigned hw = std::thread::hardware_concurrency();
-    const size_t helpers = hw > 1 ? static_cast<size_t>(hw - 1) : 1;
+    // A full core's worth of new threads costs more than one cascade scan. Four helpers is enough.
+    const size_t helpers = std::min<size_t>(4, hw > 1 ? static_cast<size_t>(hw - 1) : 1);
     const size_t spawned = std::min(n - 1, helpers);
     std::vector<std::future<void>> jobs;
     jobs.reserve(spawned);
@@ -1558,7 +1559,14 @@ void ChunkStreamingManager::UploadGPUState() {
             size_t i = 0;
             while (i < c.dirty_list.size()) {
                 size_t j = i;
-                while (j + 1 < c.dirty_list.size() && c.dirty_list[j + 1] - c.dirty_list[j] <= kMergeGap + 1) ++j;
+                while (j + 1 < c.dirty_list.size() && c.dirty_list[j + 1] - c.dirty_list[j] <= kMergeGap + 1) {
+                    // An X-axis plane is one slot every 32 ids. A gap of 48 chains that plane into
+                    // almost the whole 16 MB grid. Stop once the span is mostly tiles we did not touch.
+                    const uint32_t spanIf = c.dirty_list[j + 1] - c.dirty_list[i];
+                    const uint32_t dirtyIf = static_cast<uint32_t>(j + 2 - i);
+                    if (spanIf > dirtyIf + 64u) break;
+                    ++j;
+                }
                 const uint32_t first = c.dirty_list[i];
                 const uint32_t count = c.dirty_list[j] - first + 1;
                 cudaMemcpyAsync(c.d_cell_index + static_cast<size_t>(first) * BRICKS_PER_SC,
@@ -1634,9 +1642,16 @@ void ChunkStreamingManager::DFThread() {
         }
 
         {
-            std::lock_guard<std::mutex> occ_lk(occ_mutex_);
+            // The render thread holds this lock while it integrates and evicts. Skip the
+            // snapshot rather than stalling that work; the rebuild is requested again.
+            if (!occ_mutex_.try_lock()) {
+                std::lock_guard<std::mutex> lk(df_mutex_);
+                target->df_rebuild_requested = true;
+                continue;
+            }
             occ_snap.assign(target->occupancy.begin(), target->occupancy.end());
             loaded_snap.assign(target->sc_loaded.begin(), target->sc_loaded.end());
+            occ_mutex_.unlock();
         }
 
         BuildDF(occ_snap, loaded_snap, new_df);

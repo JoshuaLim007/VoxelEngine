@@ -510,12 +510,18 @@ int main(int argc, char **argv)
         {
         GPUDDA::CpuScope cameraScope("camera");
 
-        // 0.2 voxels/frame at 60 fps, scaled by the previous frame so speed
-        // does not change with the frame rate. Clamp hitches.
+        // 0.2 voxels/frame at 60 fps. A hitch used to become one huge step because
+        // the whole spike was integrated at once. The step follows a short average
+        // and never exceeds two frames at 60 fps.
         double dt = data.deltaTime;
         if (dt < 0.0) dt = 0.0;
-        if (dt > 0.1) dt = 0.1;
-        double cam_speed = 0.2 * (dt * 60.0) * speedScale;
+        static double smoothDt = 0.0;
+        if (dt > 0.0) {
+            if (smoothDt <= 0.0) smoothDt = dt;
+            else smoothDt += (dt - smoothDt) * 0.15;
+        }
+        const double stepDt = std::min(smoothDt, 1.0 / 30.0);
+        double cam_speed = 0.2 * (stepDt * 60.0) * speedScale;
         if (keyboard.held(SDL_SCANCODE_LSHIFT))
         {
             cam_speed *= 128;
@@ -833,8 +839,31 @@ int main(int argc, char **argv)
         running = renderer.Render(frameTime);
         {
             GPUDDA::CpuScope tailScope("frame.tail");
-            Logger::getInstance().write("Frame time", std::to_string(frameTime * 1000.0f) + " ms");
-            Logger::getInstance().write("FPS", frameTime > 0.0 ? std::to_string(1.0 / frameTime) : std::string("0"));
+            // One number for the last half-second, so a single hitch does not rewrite the counter.
+            static double fpsWindow = 0.0;
+            static int fpsFrames = 0;
+            static double shownMs = 0.0;
+            static double shownFps = 0.0;
+            if (frameTime > 0.0) {
+                fpsWindow += frameTime;
+                ++fpsFrames;
+                if (shownFps <= 0.0) {
+                    shownMs = frameTime * 1000.0;
+                    shownFps = 1.0 / frameTime;
+                }
+                if (fpsWindow >= 0.5 && fpsFrames > 0) {
+                    shownMs = 1000.0 * fpsWindow / fpsFrames;
+                    shownFps = fpsFrames / fpsWindow;
+                    fpsWindow = 0.0;
+                    fpsFrames = 0;
+                }
+            }
+            char msBuf[32];
+            char fpsBuf[32];
+            std::snprintf(msBuf, sizeof(msBuf), "%.1f ms", shownMs);
+            std::snprintf(fpsBuf, sizeof(fpsBuf), "%.0f", shownFps);
+            Logger::getInstance().write("Frame time", msBuf);
+            Logger::getInstance().write("FPS", fpsBuf);
             Logger::getInstance().update();
         }
     }
