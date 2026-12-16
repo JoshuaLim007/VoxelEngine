@@ -320,7 +320,8 @@ int main(int argc, char **argv)
     lodSettings.hysteresis = opts.lodHysteresis;
     streamingMgr.SetLodSettings(lodSettings);
 
-    void *d_pixels;
+    void* traceImage = nullptr;
+    void* shown[2] = { nullptr, nullptr };
     struct CamPos { double x, y, z; };
     CamPos cam_pos{0.0, 0.0, 0.0};
     if (opts.hasPos)
@@ -349,8 +350,16 @@ int main(int argc, char **argv)
     auto orthoWindowSize = make_float2(10, 10);
     GPUDDA::Graphics::SetOrthoWindowSize(orthoWindowSize);
 
-    cudaMalloc(&d_pixels, width * height * sizeof(PixelData));
-    cudaMemset(d_pixels, 255, width * height * sizeof(PixelData));
+    const size_t frameBytes = static_cast<size_t>(width) * height * sizeof(PixelData);
+    // The trace keeps one image: checkerboard frames fill alternate pixels and leave the
+    // other field from the previous frame. Display copies are separate so presenting the
+    // last finished image does not wipe that field.
+    cudaMalloc(&traceImage, frameBytes);
+    cudaMemset(traceImage, 0, frameBytes);
+    for (int i = 0; i < 2; ++i) {
+        cudaMalloc(&shown[i], frameBytes);
+        cudaMemset(shown[i], 0, frameBytes);
+    }
     GPUDDA::Graphics::PostProcessor postProcessor;
     GPUDDA::Graphics::PostProcessPass *fxaaPass =
         postProcessor.AddPass(std::make_unique<GPUDDA::Graphics::FXAAPass>());
@@ -377,6 +386,13 @@ int main(int argc, char **argv)
     cudaStream_t renderStream = nullptr;
     if (cudaStreamCreateWithFlags(&renderStream, cudaStreamNonBlocking) != cudaSuccess)
         renderStream = nullptr;
+    // Presents the previous frame while the next trace runs on renderStream.
+    cudaStream_t presentStream = nullptr;
+    if (cudaStreamCreateWithFlags(&presentStream, cudaStreamNonBlocking) != cudaSuccess)
+        presentStream = nullptr;
+    cudaEvent_t frameReady[2] = {};
+    for (int i = 0; i < 2; ++i)
+        cudaEventCreateWithFlags(&frameReady[i], cudaEventDisableTiming);
     int evFrame = 0;
 
     // The window's OpenGL texture, written by CUDA every frame.
@@ -582,32 +598,14 @@ int main(int argc, char **argv)
             table = streamingMgr.BuildCascadeTable(cam_pos.x, cam_pos.y, cam_pos.z);
         }
         const int ev = evFrame & 1;
-        {
-            GPUDDA::CpuScope submitScope("trace.submit");
-            {
-                GPUDDA::CpuScope joinScope("stream.join");
-                streamingMgr.JoinCopiesTo(renderStream);
-            }
-            cudaEventRecord(evStart[ev], renderStream);
-            {
-                GPUDDA::GpuScope traceGpu("gpu.trace", renderStream);
-                GPUDDA::Graphics::RenderScreenCascades(table, width, height, d_pixels, make_double3(cam_pos.x, cam_pos.y, cam_pos.z), cam_forward, cam_up, cam_right, renderStream);
-            }
-            cudaEventRecord(evStop[ev], renderStream);
-            // Voxel uploads of the next frame must not start until this trace has finished reading them.
-            streamingMgr.NoteTraceFinished(evStop[ev]);
-        }
-        const void *d_final = [&] {
-            GPUDDA::CpuScope postCpu("post");
-            GPUDDA::GpuScope postGpu("gpu.post", renderStream);
-            return postProcessor.Run(d_pixels, width, height, renderStream);
-        }();
         const auto tSubmit = tick();
-        // Present: write the final image into the window's OpenGL texture (stays on the GPU).
-        // The surface object is created once; creating and destroying it every frame is a driver hitch.
-        {
+        // Show the previous frame before queueing a new trace. Mapping the GL texture waits for
+        // that frame's event, which has been running during this frame's streaming, and does not
+        // wait for the kernel launched below.
+        if (evFrame > 0) {
             GPUDDA::CpuScope presentCpu("present");
-            cudaGraphicsMapResources(1, &presentResource, renderStream);
+            cudaStreamWaitEvent(presentStream, frameReady[ev ^ 1], 0);
+            cudaGraphicsMapResources(1, &presentResource, presentStream);
             cudaArray_t array = nullptr;
             cudaGraphicsSubResourceGetMappedArray(&array, presentResource, 0, 0);
             if (array != presentArray)
@@ -620,11 +618,33 @@ int main(int argc, char **argv)
                 presentArray = array;
             }
             {
-                GPUDDA::GpuScope presentGpu("gpu.present", renderStream);
-                GPUDDA::Graphics::PresentToSurface(d_final, presentSurface, width, height, renderStream);
+                GPUDDA::GpuScope presentGpu("gpu.present", presentStream);
+                GPUDDA::Graphics::PresentToSurface(shown[ev ^ 1], presentSurface, width, height, presentStream);
             }
-            cudaGraphicsUnmapResources(1, &presentResource, renderStream);
+            cudaGraphicsUnmapResources(1, &presentResource, presentStream);
         }
+        {
+            GPUDDA::CpuScope submitScope("trace.submit");
+            {
+                GPUDDA::CpuScope joinScope("stream.join");
+                streamingMgr.JoinCopiesTo(renderStream);
+            }
+            cudaEventRecord(evStart[ev], renderStream);
+            {
+                GPUDDA::GpuScope traceGpu("gpu.trace", renderStream);
+                GPUDDA::Graphics::RenderScreenCascades(table, width, height, traceImage, make_double3(cam_pos.x, cam_pos.y, cam_pos.z), cam_forward, cam_up, cam_right, renderStream);
+            }
+            cudaEventRecord(evStop[ev], renderStream);
+            // Voxel uploads of the next frame must not start until this trace has finished reading them.
+            streamingMgr.NoteTraceFinished(evStop[ev]);
+        }
+        const void *d_final = [&] {
+            GPUDDA::CpuScope postCpu("post");
+            GPUDDA::GpuScope postGpu("gpu.post", renderStream);
+            return postProcessor.Run(traceImage, width, height, renderStream);
+        }();
+        cudaMemcpyAsync(shown[ev], d_final, frameBytes, cudaMemcpyDeviceToDevice, renderStream);
+        cudaEventRecord(frameReady[ev], renderStream);
         const auto t3 = tick();
         {
         GPUDDA::CpuScope queryScope("gpu.query");
@@ -823,7 +843,12 @@ int main(int argc, char **argv)
         DumpTimeline();
     }
     if (presentSurface) cudaDestroySurfaceObject(presentSurface);
+    if (presentStream) cudaStreamDestroy(presentStream);
     if (renderStream) cudaStreamDestroy(renderStream);
+    for (int i = 0; i < 2; ++i) {
+        if (frameReady[i]) cudaEventDestroy(frameReady[i]);
+        cudaFree(shown[i]);
+    }
+    cudaFree(traceImage);
     cudaGraphicsUnregisterResource(presentResource);
-    cudaFree(d_pixels);
 }

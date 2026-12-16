@@ -334,6 +334,7 @@ private:
         // After a bulk reset the device grid was cleared in place.  Untouched pinned tiles still
         // hold the old chunk, so a merged upload must not include them.
         bool host_grid_stale = false;
+        bool defer_lod_clear = false;   // pin_sc_lod memset waits until the in-flight DMA finishes
         bool df_gpu_dirty = false;
         bool df_all_ones  = true;         // pinned DF holds the "no skipping" field
 
@@ -375,6 +376,8 @@ private:
     void BulkResetCascade(Cascade& c);
     void UploadGPUState();
     void WaitForPinnedCopies();
+    void CommitDeferredPins();
+    void RefreshLodPixels();
     uint32_t PhysicalSuperChunkIndex(const ChunkKey& key) const;
     bool IsWithinStreamBounds(const ChunkKey& key) const;
     bool IsBuildCancelled(const ChunkKey& key);
@@ -383,7 +386,8 @@ private:
     struct Victim { float distance; uint32_t cascade; uint32_t phys; };
     std::vector<Victim> victims_;       // max-heap by distance, rebuilt lazily once per frame
     uint64_t victims_frame_ = ~0ull;
-    void ScanCascade(Cascade& c, std::vector<BuildRequest>& out);
+    void ScanCascade(Cascade& c, std::vector<BuildRequest>& out,
+                     const std::unordered_set<ChunkKey, ChunkKeyHash>* flying);
     static bool AllocateCascade(Cascade& c);
     static void FreeCascade(Cascade& c);
     static void BuildSuperChunkDistance(const Cascade& c, uint8_t* out);
@@ -488,6 +492,9 @@ private:
     uint64_t frame_ = 0;
     LodSettings lod_settings_{};
     float    lod_bias_ = 0.0f;        // extra LOD levels while the pool is under pressure
+    double   lod_pixels_ = 1.0;       // height / (2 tan(fov/2)), refreshed once per frame
+    struct PendingPinClear { int cascade; uint32_t phys; };
+    std::vector<PendingPinClear> pending_pin_clears_;
     bool     copy_scope_open_ = false;
     uint32_t pressure_events_ = 0;    // chunks refused by the pool since the last check
     bool     camera_valid_ = false;

@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <thread>
@@ -29,6 +30,23 @@ constexpr std::chrono::milliseconds kDFCoalesce{150};
 
 // A cascade is rescanned once the camera moved this fraction of its super-chunk size.
 constexpr double kRescanFraction = 1.0 / 8.0;
+
+// Run independent host jobs together. The calling thread takes the tail so a single job
+// never starts a thread, and the workers join before return.
+template <typename Fn>
+void ParallelFor(size_t n, Fn&& fn) {
+    if (n == 0) return;
+    if (n == 1) { fn(0); return; }
+    const unsigned hw = std::thread::hardware_concurrency();
+    const size_t helpers = hw > 1 ? static_cast<size_t>(hw - 1) : 1;
+    const size_t spawned = std::min(n - 1, helpers);
+    std::vector<std::future<void>> jobs;
+    jobs.reserve(spawned);
+    for (size_t i = 0; i < spawned; ++i)
+        jobs.push_back(std::async(std::launch::async, [&fn, i] { fn(i); }));
+    for (size_t i = spawned; i < n; ++i) fn(i);
+    for (auto& job : jobs) job.get();
+}
 
 } // namespace
 
@@ -153,33 +171,36 @@ bool ChunkStreamingManager::AllocateCascade(Cascade& c) {
 void ChunkStreamingManager::BuildSuperChunkDistance(const Cascade& c, uint8_t* out) {
     constexpr uint8_t kCap = 63;
     std::memset(out, kCap, SC_TOTAL);
-    // Reused across frames: this runs on the render thread whenever a chunk's load state changes.
-    static std::vector<uint16_t> queue;
+    // One queue per calling thread: several cascades rebuild at once.
+    thread_local std::vector<uint16_t> queue;
     queue.clear();
     if (queue.capacity() < SC_TOTAL) queue.reserve(SC_TOTAL);
+    const uint8_t* loaded = c.sc_loaded.data();
+    const uint8_t* nonempty = c.sc_nonempty.data();
     for (uint32_t t = 0; t < SC_TOTAL; ++t) {
-        if (!c.sc_loaded[t] || c.sc_nonempty[t]) {
+        if (!loaded[t] || nonempty[t]) {
             out[t] = 0;
             queue.push_back(static_cast<uint16_t>(t));
         }
     }
-    auto wrap = [](int v, int n) { return v < 0 ? v + n : (v >= n ? v - n : v); };
-    for (size_t head = 0; head < queue.size(); ++head) {
+    // 26-connected Chebyshev distance on the toroidal window. X and Z are 32, Y is 8.
+    static_assert(WORLD_SC_X == 32 && WORLD_SC_Z == 32 && WORLD_SC_Y == 8, "distance wrap uses power-of-two masks");
+    for (uint32_t head = 0; head < queue.size(); ++head) {
         const uint32_t t = queue[head];
         const uint8_t next = static_cast<uint8_t>(out[t] + 1u);
         if (next >= kCap) continue;
-        const int x = static_cast<int>(t % WORLD_SC_X);
-        const int y = static_cast<int>((t / WORLD_SC_X) % WORLD_SC_Y);
-        const int z = static_cast<int>(t / (WORLD_SC_X * WORLD_SC_Y));
+        const int x = static_cast<int>(t & 31u);
+        const int y = static_cast<int>((t >> 5) & 7u);
+        const int z = static_cast<int>(t >> 8);
         for (int dz = -1; dz <= 1; ++dz) {
-            const int nz = wrap(z + dz, static_cast<int>(WORLD_SC_Z));
+            const int nz = (z + dz + 32) & 31;
+            const uint32_t zbase = static_cast<uint32_t>(nz) << 8;
             for (int dy = -1; dy <= 1; ++dy) {
-                const int ny = wrap(y + dy, static_cast<int>(WORLD_SC_Y));
+                const int ny = (y + dy + 8) & 7;
+                const uint32_t ybase = zbase + (static_cast<uint32_t>(ny) << 5);
                 for (int dx = -1; dx <= 1; ++dx) {
                     if (!dx && !dy && !dz) continue;
-                    const int nx = wrap(x + dx, static_cast<int>(WORLD_SC_X));
-                    const uint32_t nt = static_cast<uint32_t>(nx) + static_cast<uint32_t>(ny) * WORLD_SC_X +
-                                        static_cast<uint32_t>(nz) * WORLD_SC_X * WORLD_SC_Y;
+                    const uint32_t nt = ybase + static_cast<uint32_t>((x + dx + 32) & 31);
                     if (out[nt] <= next) continue;
                     out[nt] = next;
                     queue.push_back(static_cast<uint16_t>(nt));
@@ -188,7 +209,7 @@ void ChunkStreamingManager::BuildSuperChunkDistance(const Cascade& c, uint8_t* o
         }
     }
     for (uint32_t t = 0; t < SC_TOTAL; ++t)
-        if (!c.sc_loaded[t]) out[t] |= SC_NOT_RESIDENT;
+        if (!loaded[t]) out[t] |= SC_NOT_RESIDENT;
 }
 
 // Column tops for the tracer's 2.5D skip, coarsest cascade first: a super-chunk without data inherits
@@ -348,12 +369,18 @@ float ChunkStreamingManager::ChunkDistance(const ChunkKey& key) const {
     return static_cast<float>(std::sqrt(d2));
 }
 
-float ChunkStreamingManager::LodFloat(float distance) const {
-    // A voxel of edge s at distance d covers s * K / d pixels, K = height / (2 tan(fov/2)).
+void ChunkStreamingManager::RefreshLodPixels() {
+    // K = height / (2 tan(fov/2)). Cached once per frame; LodFloat stays in double so a
+    // boundary decision matches the per-call formula.
     const double kPixels = lod_settings_.screen_height /
         (2.0 * std::tan(lod_settings_.fov_degrees * 0.5 * 3.14159265358979323846 / 180.0));
+    lod_pixels_ = kPixels > 1e-9 ? kPixels : 1e-9;
+}
+
+float ChunkStreamingManager::LodFloat(float distance) const {
+    // A voxel of edge s at distance d covers s * K / d pixels.
     const double d = std::max(static_cast<double>(distance), 1.0);
-    const double lod = std::log2(lod_settings_.pixel_threshold * d / kPixels) + lod_bias_;
+    const double lod = std::log2(lod_settings_.pixel_threshold * d / lod_pixels_) + lod_bias_;
     return static_cast<float>(std::min(std::max(lod, -4.0), 40.0));
 }
 
@@ -487,6 +514,27 @@ void ChunkStreamingManager::JoinCopiesTo(cudaStream_t renderStream) const {
         cudaStreamWaitEvent(renderStream, pinned_copies_done_, 0);
 }
 
+void ChunkStreamingManager::CommitDeferredPins() {
+    if (!pending_pin_clears_.empty()) {
+        std::lock_guard<std::mutex> occ_lk(occ_mutex_);
+        for (const PendingPinClear& item : pending_pin_clears_) {
+            Cascade& c = cascades_[item.cascade];
+            const uint32_t tile = item.phys * BRICKS_PER_SC;
+            for (uint32_t i = 0; i < BRICKS_PER_SC; ++i) {
+                const uint32_t idx = tile + i;
+                c.pin_cell_index[idx] = BRICK_EMPTY;
+                c.pin_lr_bits[idx >> 5] &= ~(1u << (idx & 31u));
+            }
+        }
+        pending_pin_clears_.clear();
+    }
+    for (Cascade& c : cascades_) {
+        if (!c.defer_lod_clear) continue;
+        if (c.pin_sc_lod) std::memset(c.pin_sc_lod, 0, SC_TOTAL);
+        c.defer_lod_clear = false;
+    }
+}
+
 void ChunkStreamingManager::WaitForPinnedCopies() {
     if (!pinned_copy_pending_) return;
     // Only the copies out of the pinned buffers must be done before they are rewritten: waiting on
@@ -532,7 +580,8 @@ void ChunkStreamingManager::RequestDistanceFieldRebuild(Cascade& c) {
 // ============================================================
 // Walk one cascade's whole window: refresh distances, collect work.
 // ============================================================
-void ChunkStreamingManager::ScanCascade(Cascade& c, std::vector<BuildRequest>& out) {
+void ChunkStreamingManager::ScanCascade(Cascade& c, std::vector<BuildRequest>& out,
+                                       const std::unordered_set<ChunkKey, ChunkKeyHash>* flying) {
     bool skipped_retry = false;
     for (int iz = 0; iz < kWindow[2]; ++iz) {
         for (int iy = 0; iy < kWindow[1]; ++iy) {
@@ -557,7 +606,9 @@ void ChunkStreamingManager::ScanCascade(Cascade& c, std::vector<BuildRequest>& o
                     s.provisional = false;   // a stand-in that already has its canonical LOD is final
                     continue;
                 }
-                if (!in_flight_.empty() && in_flight_.count(key)) continue;
+                if (flying) {
+                    if (!flying->empty() && flying->count(key)) continue;
+                } else if (!in_flight_.empty() && in_flight_.count(key)) continue;
                 out.push_back({ key, want, ChunkPriority(key, dist, !resident), !resident, bootstrap });
             }
         }
@@ -578,16 +629,12 @@ void ChunkStreamingManager::UpdateCamera(double cam_x, double cam_y, double cam_
         cudaStreamWaitEvent(copy_stream_ ? copy_stream_ : nullptr, trace_done_, 0);
         trace_done_ = nullptr;
     }
-    const auto wait0 = std::chrono::steady_clock::now();
-    {
-        CpuScope waitScope("stream.wait");
-        WaitForPinnedCopies();
-    }
-    frame_profile_.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wait0).count();
     // Copies and memsets queued below are timed until FlushUploads records the end event.
+    // The CPU wait for the previous DMA is deferred until after the scan, so planning overlaps it.
     copy_scope_open_ = GpuProfiler::Get().Begin("gpu.copies", copy_stream_);
     ++frame_;
     UpdatePoolPressure();
+    RefreshLodPixels();
 
     cam_pos_[0] = cam_x; cam_pos_[1] = cam_y; cam_pos_[2] = cam_z;
     cam_fwd_ = cam_fwd;
@@ -678,6 +725,8 @@ void ChunkStreamingManager::UpdateCamera(double cam_x, double cam_y, double cam_
     const auto scan0 = std::chrono::steady_clock::now();
     {
     CpuScope scanScope("stream.scan");
+    std::vector<Cascade*> todo;
+    todo.reserve(cascades_.size());
     for (Cascade& c : cascades_) {
         const double thr = c.sc_size * kRescanFraction;
         const double dx = std::fabs(pred_pos_[0] - c.scan_cam[0]);
@@ -689,23 +738,28 @@ void ChunkStreamingManager::UpdateCamera(double cam_x, double cam_y, double cam_
                            (vel_zero_ && (dx > 0.0 || dy > 0.0 || dz > 0.0));
         const bool look_again = c.backlog && c.pending.empty() && frame_ >= c.next_backlog_scan;
         if (!(moved || look_again || c.scan_bias != lod_bias_)) continue;
-        ++frame_profile_.cascades_scanned;
-
+        todo.push_back(&c);
+    }
+    frame_profile_.cascades_scanned += static_cast<uint32_t>(todo.size());
+    if (!todo.empty()) {
+    // Snapshot of keys already being built. Workers do not insert into this map during the scan.
+    std::unordered_set<ChunkKey, ChunkKeyHash> flying;
+    flying.reserve(in_flight_.size());
+    for (const auto& kv : in_flight_) flying.insert(kv.first);
+    const double scanCam[3] = { pred_pos_[0], pred_pos_[1], pred_pos_[2] };
+    const float bias = lod_bias_;
+    const uint64_t frameNow = frame_;
+    ParallelFor(todo.size(), [&](size_t i) {
+        Cascade& c = *todo[i];
         c.backlog = false;
         c.pending.clear();
-        {
-            static const char* kCascadeScan[10] = {
-                "stream.scan.c0", "stream.scan.c1", "stream.scan.c2", "stream.scan.c3", "stream.scan.c4",
-                "stream.scan.c5", "stream.scan.c6", "stream.scan.c7", "stream.scan.c8", "stream.scan.c9" };
-            const char* scanName = (c.index >= 0 && c.index < 10) ? kCascadeScan[c.index] : "stream.scan.cx";
-            CpuScope cascadeScope(scanName);
-            ScanCascade(c, c.pending);
-            std::make_heap(c.pending.begin(), c.pending.end());
-        }
+        ScanCascade(c, c.pending, &flying);
+        std::make_heap(c.pending.begin(), c.pending.end());
         c.scanned = true;
-        for (int a = 0; a < 3; ++a) c.scan_cam[a] = pred_pos_[a];
-        c.scan_bias = lod_bias_;
-        c.next_backlog_scan = frame_ + 4;
+        for (int a = 0; a < 3; ++a) c.scan_cam[a] = scanCam[a];
+        c.scan_bias = bias;
+        c.next_backlog_scan = frameNow + 4;
+    });
     }
     }
     frame_profile_.scan_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - scan0).count();
@@ -798,6 +852,24 @@ void ChunkStreamingManager::UpdateCamera(double cam_x, double cam_y, double cam_
     }
     frame_profile_.queue_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - queue0).count();
     build_queue_cv_.notify_all();
+
+    // Planning above does not touch pinned grids. Wait here, after it has overlapped the previous
+    // DMA, then publish the eviction clears those copies were still reading.
+    const auto wait0 = std::chrono::steady_clock::now();
+    {
+        CpuScope waitScope("stream.wait");
+        WaitForPinnedCopies();
+    }
+    frame_profile_.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wait0).count();
+    bool pinWork = !pending_pin_clears_.empty();
+    if (!pinWork) {
+        for (const Cascade& c : cascades_)
+            if (c.defer_lod_clear) { pinWork = true; break; }
+    }
+    if (pinWork) {
+        CpuScope pinScope("stream.pin");
+        CommitDeferredPins();
+    }
 }
 
 // ============================================================
@@ -1327,13 +1399,12 @@ void ChunkStreamingManager::EvictSlots(Cascade& c, const uint32_t* phys, uint32_
         for (uint32_t n = 0; n < count; ++n) {
             const uint32_t p = phys[n];
             const uint32_t tile = p * BRICKS_PER_SC;
-            for (uint32_t i = 0; i < BRICKS_PER_SC; ++i) {
-                const uint32_t idx = tile + i;
-                c.pin_cell_index[idx] = BRICK_EMPTY;
-                c.occupancy[idx] = 0u;
-                c.pin_lr_bits[idx >> 5] &= ~(1u << (idx & 31u));
-            }
+            // Occupancy is host-only. The pinned grids are still being DMA'd, so their clears
+            // wait until CommitDeferredPins.
+            for (uint32_t i = 0; i < BRICKS_PER_SC; ++i)
+                c.occupancy[tile + i] = 0u;
             c.sc_loaded[p] = 0u;
+            pending_pin_clears_.push_back(PendingPinClear{ c.index, p });
         }
     }
 
@@ -1384,7 +1455,7 @@ void ChunkStreamingManager::BulkResetCascade(Cascade& c) {
     if (c.d_cell_index) cudaMemsetAsync(c.d_cell_index, 0xFF, static_cast<size_t>(LR_TOTAL) * sizeof(uint32_t), copy_stream_);
     if (c.d_lowres_bits) cudaMemsetAsync(c.d_lowres_bits, 0, static_cast<size_t>(lr_words_) * sizeof(uint32_t), copy_stream_);
     if (c.d_sc_lod) cudaMemsetAsync(c.d_sc_lod, 0, SC_TOTAL, copy_stream_);
-    if (c.pin_sc_lod) std::memset(c.pin_sc_lod, 0, SC_TOTAL);
+    c.defer_lod_clear = true;
     c.host_grid_stale = true;
     frame_profile_.upload_bytes += static_cast<uint64_t>(LR_TOTAL) * sizeof(uint32_t)
         + static_cast<uint64_t>(lr_words_) * sizeof(uint32_t) + SC_TOTAL;
@@ -1415,6 +1486,17 @@ void ChunkStreamingManager::UploadGPUState() {
         RebuildColumnTops();
         col_tops_dirty_ = false;
         any = true;
+    }
+    // Every cascade whose super-chunk residency changed rebuilds its distance in parallel.
+    // The DMA itself stays on this thread so the copy stream is ordered.
+    std::vector<Cascade*> dist_jobs;
+    for (Cascade& c : cascades_)
+        if (c.sc_dist_dirty) dist_jobs.push_back(&c);
+    if (!dist_jobs.empty()) {
+        CpuScope distanceScope("stream.upload.distance");
+        ParallelFor(dist_jobs.size(), [&](size_t i) {
+            BuildSuperChunkDistance(*dist_jobs[i], dist_jobs[i]->pin_sc_dist);
+        });
     }
     for (Cascade& c : cascades_) {
         uint8_t* df_src = nullptr;
@@ -1499,8 +1581,6 @@ void ChunkStreamingManager::UploadGPUState() {
         }
         }
         if (c.sc_dist_dirty) {
-            CpuScope distanceScope("stream.upload.distance");
-            BuildSuperChunkDistance(c, c.pin_sc_dist);
             cudaMemcpyAsync(c.d_sc_dist, c.pin_sc_dist, SC_TOTAL, cudaMemcpyHostToDevice, copy_stream_);
             c.sc_dist_dirty = false;
             frame_profile_.upload_bytes += SC_TOTAL;
