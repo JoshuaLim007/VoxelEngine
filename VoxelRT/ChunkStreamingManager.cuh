@@ -232,8 +232,12 @@ public:
     // uploads changed GPU state.  Returns true if GPU data changed.
     bool FlushUploads();
 
-    // The uploads of this frame run on their own stream, so they overlap the kernel that is
-    // still drawing the previous frame.  The render stream must wait for them before it traces.
+    // Recorded just after the trace kernel (not owned).  The next UpdateCamera makes the copy
+    // stream wait for it before replacing pool bricks, cell indices, or per-chunk LOD, so the
+    // in-flight trace never sees one of those updated and the others still old.
+    void NoteTraceFinished(cudaEvent_t done);
+
+    // The render stream must wait for this frame's uploads before it traces.
     void JoinCopiesTo(cudaStream_t renderStream) const;
 
     // Blocking helper: pumps the streamer until every cascade-0 SC within `radius_sc`
@@ -428,6 +432,7 @@ private:
     std::vector<FreeRange> free_ranges_;
     std::vector<FreeRange> freed_scratch_;
     cudaStream_t copy_stream_ = nullptr;
+    cudaEvent_t  trace_done_ = nullptr;   // previous frame's trace, not owned
     uint64_t pool_used_words_ = 0;
     uint32_t pool_words_ = POOL_WORDS;   // actual allocation (may be smaller if the GPU is short on memory)
     uint32_t* d_pool_ = nullptr;

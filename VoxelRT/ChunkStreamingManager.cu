@@ -476,6 +476,10 @@ float ChunkStreamingManager::ChunkPriority(const ChunkKey& key, float distance, 
 }
 
 // ============================================================
+void ChunkStreamingManager::NoteTraceFinished(cudaEvent_t done) {
+    trace_done_ = done;
+}
+
 void ChunkStreamingManager::JoinCopiesTo(cudaStream_t renderStream) const {
     if (pinned_copy_pending_ && pinned_copies_done_)
         cudaStreamWaitEvent(renderStream, pinned_copies_done_, 0);
@@ -563,6 +567,15 @@ void ChunkStreamingManager::ScanCascade(Cascade& c, std::vector<BuildRequest>& o
 // ============================================================
 void ChunkStreamingManager::UpdateCamera(double cam_x, double cam_y, double cam_z, float3 cam_fwd) {
     frame_profile_ = {};
+    // Device stores (pool bricks, cell index, per-chunk LOD) are read by the trace that is still
+    // in flight.  Queueing the new LOD's bytes over them made that frame draw a chunk with the new
+    // level and the previous brick, which flashes for one frame when the camera is moving fast.
+    // The wait is on the copy stream, so the CPU does not block; the following trace waits for the
+    // copies via JoinCopiesTo.
+    if (trace_done_) {
+        cudaStreamWaitEvent(copy_stream_ ? copy_stream_ : nullptr, trace_done_, 0);
+        trace_done_ = nullptr;
+    }
     const auto wait0 = std::chrono::steady_clock::now();
     WaitForPinnedCopies();
     frame_profile_.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wait0).count();
@@ -1159,9 +1172,9 @@ void ChunkStreamingManager::IntegrateResult(ChunkBuildResult& result) {
             s->key = key;
             return;
         }
-        // Async copies from the pinned staging buffer, on the render stream: they run after the frame
-        // that may still be reading the old contents of these ranges and before the next one.  A
-        // synchronous copy would block the CPU until the in-flight render kernel finished.
+        // Async copies on the copy stream.  UpdateCamera has already made that stream wait until the
+        // in-flight trace is done, and the next trace waits for these copies, so an LOD swap is never
+        // visible half-applied.  A synchronous copy would block the CPU until that trace finished.
         const bool staged = pin_staging_ && staging_used_ + word_count <= STAGING_WORDS;
         const uint32_t* src = d.words.data();
         if (staged) {

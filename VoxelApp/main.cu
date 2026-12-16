@@ -535,6 +535,8 @@ int main(int argc, char **argv)
         cudaEventRecord(evStart[ev], renderStream);
         GPUDDA::Graphics::RenderScreenCascades(table, width, height, d_pixels, make_double3(cam_pos.x, cam_pos.y, cam_pos.z), cam_forward, cam_up, cam_right, renderStream);
         cudaEventRecord(evStop[ev], renderStream);
+        // Voxel uploads of the next frame must not start until this trace has finished reading them.
+        streamingMgr.NoteTraceFinished(evStop[ev]);
         const void *d_final = postProcessor.Run(d_pixels, width, height, renderStream);
         const auto tSubmit = tick();
         // Present: write the final image into the window's OpenGL texture (stays on the GPU).
