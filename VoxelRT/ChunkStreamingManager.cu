@@ -1,6 +1,8 @@
 #include "ChunkStreamingManager.cuh"
 #include "VirtualMap.h"
 #include "Logger.h"
+#include "FrameProfiler.h"
+#include "GpuProfiler.h"
 #undef min
 #undef max
 
@@ -577,8 +579,13 @@ void ChunkStreamingManager::UpdateCamera(double cam_x, double cam_y, double cam_
         trace_done_ = nullptr;
     }
     const auto wait0 = std::chrono::steady_clock::now();
-    WaitForPinnedCopies();
+    {
+        CpuScope waitScope("stream.wait");
+        WaitForPinnedCopies();
+    }
     frame_profile_.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wait0).count();
+    // Copies and memsets queued below are timed until FlushUploads records the end event.
+    copy_scope_open_ = GpuProfiler::Get().Begin("gpu.copies", copy_stream_);
     ++frame_;
     UpdatePoolPressure();
 
@@ -589,6 +596,7 @@ void ChunkStreamingManager::UpdateCamera(double cam_x, double cam_y, double cam_
     // Smoothed camera velocity -> look-ahead position.  LOD, priority and scanning use it, so
     // chunks refine before the camera gets there; windows and eviction stay on the real position.
     {
+        CpuScope predictScope("stream.predict");
         const auto now = std::chrono::steady_clock::now();
         if (have_prev_cam_) {
             const double dt = std::chrono::duration<double>(now - last_camera_time_).count();
@@ -621,6 +629,8 @@ void ChunkStreamingManager::UpdateCamera(double cam_x, double cam_y, double cam_
 
     // Windows follow the camera; evict resident chunks that left theirs.
     const auto evict0 = std::chrono::steady_clock::now();
+    {
+    CpuScope evictScope("stream.evict");
     for (Cascade& c : cascades_) {
         int64_t f[3];
         for (int a = 0; a < 3; ++a)
@@ -650,10 +660,12 @@ void ChunkStreamingManager::UpdateCamera(double cam_x, double cam_y, double cam_
             EvictSlots(c, evict_list_.data(), static_cast<uint32_t>(evict_list_.size()));
         }
     }
+    }
     frame_profile_.evict_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - evict0).count();
 
     // Stop builds that are no longer useful.
     {
+        CpuScope cancelScope("stream.cancel");
         std::lock_guard<std::mutex> lk(build_state_mutex_);
         for (const auto& key : building_) {
             if (!IsWithinStreamBounds(key)) cancel_requested_.insert(key);
@@ -664,6 +676,8 @@ void ChunkStreamingManager::UpdateCamera(double cam_x, double cam_y, double cam_
     // there is something to look at again (a chunk to refine, a pool refusal to retry).  Every cascade
     // keeps its own candidate heap, so a finer cascade can never starve a coarser one.
     const auto scan0 = std::chrono::steady_clock::now();
+    {
+    CpuScope scanScope("stream.scan");
     for (Cascade& c : cascades_) {
         const double thr = c.sc_size * kRescanFraction;
         const double dx = std::fabs(pred_pos_[0] - c.scan_cam[0]);
@@ -679,12 +693,20 @@ void ChunkStreamingManager::UpdateCamera(double cam_x, double cam_y, double cam_
 
         c.backlog = false;
         c.pending.clear();
-        ScanCascade(c, c.pending);
-        std::make_heap(c.pending.begin(), c.pending.end());
+        {
+            static const char* kCascadeScan[10] = {
+                "stream.scan.c0", "stream.scan.c1", "stream.scan.c2", "stream.scan.c3", "stream.scan.c4",
+                "stream.scan.c5", "stream.scan.c6", "stream.scan.c7", "stream.scan.c8", "stream.scan.c9" };
+            const char* scanName = (c.index >= 0 && c.index < 10) ? kCascadeScan[c.index] : "stream.scan.cx";
+            CpuScope cascadeScope(scanName);
+            ScanCascade(c, c.pending);
+            std::make_heap(c.pending.begin(), c.pending.end());
+        }
         c.scanned = true;
         for (int a = 0; a < 3; ++a) c.scan_cam[a] = pred_pos_[a];
         c.scan_bias = lod_bias_;
         c.next_backlog_scan = frame_ + 4;
+    }
     }
     frame_profile_.scan_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - scan0).count();
 
@@ -694,6 +716,7 @@ void ChunkStreamingManager::UpdateCamera(double cam_x, double cam_y, double cam_
     // picks it up.
     const auto queue0 = std::chrono::steady_clock::now();
     {
+        CpuScope queueScope("stream.queue");
         std::lock_guard<std::mutex> lk(build_queue_mutex_);
         queue_scratch_.clear();
         while (!build_queue_.empty()) {
@@ -780,7 +803,10 @@ void ChunkStreamingManager::UpdateCamera(double cam_x, double cam_y, double cam_
 // ============================================================
 bool ChunkStreamingManager::FlushUploads() {
     const auto wait0 = std::chrono::steady_clock::now();
-    WaitForPinnedCopies();
+    {
+        CpuScope waitScope("stream.wait");
+        WaitForPinnedCopies();
+    }
     frame_profile_.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wait0).count();
 
     DrainUploads();
@@ -788,6 +814,8 @@ bool ChunkStreamingManager::FlushUploads() {
     uint32_t chunks = 0;
     uint64_t words = 0;
     const auto flush_start = std::chrono::steady_clock::now();
+    {
+    CpuScope integrateScope("stream.integrate");
     while (ready_begin_ < ready_.size() && chunks < MAX_INTEGRATE_CHUNKS_PER_FRAME &&
            (chunks == 0 || (words < MAX_INTEGRATE_WORDS_PER_FRAME &&
                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - flush_start).count()
@@ -826,13 +854,21 @@ bool ChunkStreamingManager::FlushUploads() {
         ++chunks;
         words += word_count;
     }
+    }
     frame_profile_.integrate_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - flush_start).count();
     frame_profile_.integrated += chunks;
     frame_profile_.integrated_words += static_cast<uint32_t>(words);
 
     const auto upload0 = std::chrono::steady_clock::now();
-    UploadGPUState();
+    {
+        CpuScope uploadScope("stream.upload");
+        UploadGPUState();
+    }
     frame_profile_.upload_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - upload0).count();
+    if (copy_scope_open_) {
+        GpuProfiler::Get().End(copy_stream_);
+        copy_scope_open_ = false;
+    }
 
     if (ready_begin_ == ready_.size()) {
         ready_.clear();
@@ -1375,12 +1411,15 @@ void ChunkStreamingManager::UploadGPUState() {
     bool any = staging_used_ > 0;   // pool copies out of the staging buffer were issued
     if (staging_used_ > 0) frame_profile_.upload_bytes += static_cast<uint64_t>(staging_used_) * sizeof(uint32_t);
     if (col_tops_dirty_) {
+        CpuScope columnsScope("stream.upload.columns");
         RebuildColumnTops();
         col_tops_dirty_ = false;
         any = true;
     }
     for (Cascade& c : cascades_) {
         uint8_t* df_src = nullptr;
+        bool fieldWork = false;
+        const double fieldStart = FrameProfiler::Get().NowUs();
         {
             const auto df0 = std::chrono::steady_clock::now();
             std::lock_guard<std::mutex> lk(df_mutex_);
@@ -1390,6 +1429,7 @@ void ChunkStreamingManager::UploadGPUState() {
                 c.df_ready = c.df_write;
                 c.df_write ^= 1;
                 c.df_result_ready = false;
+                fieldWork = true;
             }
             if (c.df_ready >= 0) {
                 df_src = c.pin_df[c.df_ready];
@@ -1397,6 +1437,7 @@ void ChunkStreamingManager::UploadGPUState() {
                 c.df_ready = -1;
                 c.df_all_ones = false;
                 c.df_gpu_dirty = false;
+                fieldWork = true;
             }
             frame_profile_.df_publish_ms += std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - df0).count();
@@ -1405,8 +1446,16 @@ void ChunkStreamingManager::UploadGPUState() {
             cudaMemcpyAsync(c.d_dist_field, df_src, LR_TOTAL * sizeof(uint8_t), cudaMemcpyHostToDevice, copy_stream_);
             frame_profile_.upload_bytes += LR_TOTAL;
             any = true;
+            fieldWork = true;
+        }
+        if (fieldWork) {
+            auto& fp = FrameProfiler::Get();
+            fp.Add("stream.upload.field", fp.Frame(), fieldStart,
+                   static_cast<float>(fp.NowUs() - fieldStart), 1, false);
         }
 
+        if (c.gpu_full_dirty || !c.dirty_list.empty()) {
+        CpuScope gridScope("stream.upload.grid");
         if (c.gpu_full_dirty) {
             cudaMemcpyAsync(c.d_cell_index, c.pin_cell_index, static_cast<size_t>(LR_TOTAL) * sizeof(uint32_t),
                             cudaMemcpyHostToDevice, copy_stream_);
@@ -1448,7 +1497,9 @@ void ChunkStreamingManager::UploadGPUState() {
             c.dirty_list.clear();
             any = true;
         }
+        }
         if (c.sc_dist_dirty) {
+            CpuScope distanceScope("stream.upload.distance");
             BuildSuperChunkDistance(c, c.pin_sc_dist);
             cudaMemcpyAsync(c.d_sc_dist, c.pin_sc_dist, SC_TOTAL, cudaMemcpyHostToDevice, copy_stream_);
             c.sc_dist_dirty = false;

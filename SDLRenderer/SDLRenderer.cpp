@@ -90,6 +90,7 @@ bool Renderer::Render(double& frameTime)
     }
 
     // Texture row 0 is the top of the image; GL texture coordinates start at the bottom.
+    const auto swap0 = std::chrono::high_resolution_clock::now();
     glBindTexture(GL_TEXTURE_2D, texture);
     glBegin(GL_QUADS);
     glTexCoord2f(0.0f, 1.0f); glVertex2f(-1.0f, -1.0f);
@@ -98,6 +99,11 @@ bool Renderer::Render(double& frameTime)
     glTexCoord2f(0.0f, 0.0f); glVertex2f(-1.0f,  1.0f);
     glEnd();
     SDL_GL_SwapWindow(window);
+    if (swapTiming_) {
+        const double swapMs = std::chrono::duration<double, std::milli>(
+            std::chrono::high_resolution_clock::now() - swap0).count();
+        swapTiming_(swapMs);
+    }
 
     auto t1 = std::chrono::high_resolution_clock::now();
     auto td = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count() / (1000.0 * 1000.0);

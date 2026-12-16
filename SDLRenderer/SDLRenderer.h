@@ -47,6 +47,12 @@ class Renderer
     bool Init(int width, int height, float scale);
     void Close();
     bool Render(double& frameTime);
+    // Called with the milliseconds spent drawing the quad and swapping the window.
+    // Invoked after the swap returns, so the callback itself is not on the frame that stalled.
+    void SetSwapTiming(void (*fn)(double ms)) { swapTiming_ = fn; }
+
+private:
+    void (*swapTiming_)(double) = nullptr;
 };
 
 #include <array>

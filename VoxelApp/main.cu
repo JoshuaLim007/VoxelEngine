@@ -19,6 +19,9 @@
 #include <sstream>
 #include <string>
 #include "Logger.h"
+#include "FrameProfiler.h"
+#include "GpuProfiler.h"
+#include <cstdio>
 #include <vector>
 #include <cuda_gl_interop.h>
 
@@ -51,6 +54,7 @@ constexpr double kStartClearanceMetres = 12.0;
 //   --mc-dwell N           frames to stay at each pose (default 48)
 //   --mc-stutter-ms X      a frame slower than this is a stutter (default 16.7)
 //   --profile file.csv     write the per-frame monte-carlo table once, at the end
+//   --timeline file.json   record a Chrome/Perfetto timeline and write it on exit (F4 writes it too)
 struct Options
 {
     std::string capturePath;
@@ -78,6 +82,7 @@ struct Options
     int mcDwell = 48;
     double mcStutterMs = 16.7;
     std::string profilePath;
+    std::string timelinePath;
 };
 
 static Options ParseOptions(int argc, char **argv)
@@ -122,6 +127,7 @@ static Options ParseOptions(int argc, char **argv)
         else if (a == "--mc-dwell" && next(1)) o.mcDwell = std::max(1, std::atoi(argv[++i]));
         else if (a == "--mc-stutter-ms" && next(1)) o.mcStutterMs = std::max(0.0, std::atof(argv[++i]));
         else if (a == "--profile" && next(1)) o.profilePath = argv[++i];
+        else if (a == "--timeline" && next(1)) o.timelinePath = argv[++i];
     }
     return o;
 }
@@ -158,6 +164,18 @@ static McPose MakeMonteCarloPose(std::mt19937& rng, double radiusWorld)
     p.yaw = static_cast<float>(u(rng) * 6.28318530717958647692);
     p.pitch = static_cast<float>((u(rng) * 2.0 - 1.0) * 0.7);
     return p;
+}
+
+static void DumpTimeline()
+{
+    GPUDDA::GpuProfiler::Get().Finish();
+    auto& p = GPUDDA::FrameProfiler::Get();
+    if (p.Dump(p.Path())) {
+        std::printf("[Timeline] wrote %s\n", p.Path());
+        p.PrintSummary();
+    } else {
+        std::printf("[Timeline] could not write %s\n", p.Path());
+    }
 }
 
 static std::string FrameStats(std::vector<double> t);
@@ -279,6 +297,8 @@ int main(int argc, char **argv)
     const Options opts = ParseOptions(argc, argv);
     const bool monteCarlo = opts.monteCarlo > 0;
     const bool captureMode = !opts.capturePath.empty() && !monteCarlo;
+    if (!opts.timelinePath.empty())
+        GPUDDA::FrameProfiler::Get().SetPath(opts.timelinePath.c_str());
 
     constexpr int factor = GPUDDA::STREAM_BRICK_DIM;
     Renderer renderer("SDL Window");
@@ -396,7 +416,15 @@ int main(int argc, char **argv)
     cudaArray_t presentArray = nullptr;
     cudaSurfaceObject_t presentSurface = 0;
 
+    renderer.SetSwapTiming([](double ms) {
+        auto& p = GPUDDA::FrameProfiler::Get();
+        p.Add("present.swap", p.Frame(), p.NowUs() - ms * 1000.0, static_cast<float>(ms * 1000.0), 0, false);
+    });
+
     renderer.AddRenderEventCallback([&](const CallbackData &data) {
+        GPUDDA::FrameProfiler::Get().BeginFrame(static_cast<uint64_t>(evFrame));
+        {
+        GPUDDA::CpuScope inputScope("input");
         SDL_Event e;
         while (SDL_PollEvent(&e))
         {
@@ -436,10 +464,17 @@ int main(int argc, char **argv)
                 if (cam_eular.x < -kPitchLimit) cam_eular.x = -kPitchLimit;
             }
         }
+        }
+        {
+        GPUDDA::CpuScope keysScope("input.keys");
         keyboard.update();
         if (monteCarlo && !mcRows.empty())
             mcRows.back().wall_ms = data.deltaTime * 1000.0;
 
+        if (keyboard.down(SDL_SCANCODE_F4)) {
+            GPUDDA::CpuScope dumpScope("profiler.dump");
+            DumpTimeline();
+        }
         if (keyboard.down(SDL_SCANCODE_F3))
         {
             debugView = (debugView + 1) % GPUDDA::Graphics::DEBUG_VIEW_COUNT;
@@ -454,6 +489,10 @@ int main(int argc, char **argv)
         }
 
         if (keyboard.down(SDL_SCANCODE_F2)) fxaaPass->enabled = !fxaaPass->enabled;
+        }
+        double camUnitsPerSec = 0.0;
+        {
+        GPUDDA::CpuScope cameraScope("camera");
 
         // 0.2 voxels/frame at 60 fps, scaled by the previous frame so speed
         // does not change with the frame rate. Clamp hitches.
@@ -520,28 +559,54 @@ int main(int argc, char **argv)
             cam_pos.y = flyStart.y + (opts.flyTo[1] - flyStart.y) * t;
             cam_pos.z = flyStart.z + (opts.flyTo[2] - flyStart.z) * t;
         }
+        camUnitsPerSec = dt > 1.0e-4 ? cam_speed / dt : 0.0;
+        }
         auto tick = []() { return std::chrono::steady_clock::now(); };
         auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
             return std::chrono::duration<double, std::milli>(b - a).count();
         };
         const auto t0 = tick();
-        streamingMgr.UpdateCamera(cam_pos.x, cam_pos.y, cam_pos.z, cam_forward);
+        {
+            GPUDDA::CpuScope updateScope("stream.update");
+            streamingMgr.UpdateCamera(cam_pos.x, cam_pos.y, cam_pos.z, cam_forward);
+        }
         const auto t1 = tick();
-        streamingMgr.FlushUploads();
+        {
+            GPUDDA::CpuScope flushScope("stream.flush");
+            streamingMgr.FlushUploads();
+        }
         const auto t2 = tick();
-        const GPUDDA::CascadeTable table = streamingMgr.BuildCascadeTable(cam_pos.x, cam_pos.y, cam_pos.z);
+        GPUDDA::CascadeTable table;
+        {
+            GPUDDA::CpuScope tableScope("cascade.table");
+            table = streamingMgr.BuildCascadeTable(cam_pos.x, cam_pos.y, cam_pos.z);
+        }
         const int ev = evFrame & 1;
-        streamingMgr.JoinCopiesTo(renderStream);
-        cudaEventRecord(evStart[ev], renderStream);
-        GPUDDA::Graphics::RenderScreenCascades(table, width, height, d_pixels, make_double3(cam_pos.x, cam_pos.y, cam_pos.z), cam_forward, cam_up, cam_right, renderStream);
-        cudaEventRecord(evStop[ev], renderStream);
-        // Voxel uploads of the next frame must not start until this trace has finished reading them.
-        streamingMgr.NoteTraceFinished(evStop[ev]);
-        const void *d_final = postProcessor.Run(d_pixels, width, height, renderStream);
+        {
+            GPUDDA::CpuScope submitScope("trace.submit");
+            {
+                GPUDDA::CpuScope joinScope("stream.join");
+                streamingMgr.JoinCopiesTo(renderStream);
+            }
+            cudaEventRecord(evStart[ev], renderStream);
+            {
+                GPUDDA::GpuScope traceGpu("gpu.trace", renderStream);
+                GPUDDA::Graphics::RenderScreenCascades(table, width, height, d_pixels, make_double3(cam_pos.x, cam_pos.y, cam_pos.z), cam_forward, cam_up, cam_right, renderStream);
+            }
+            cudaEventRecord(evStop[ev], renderStream);
+            // Voxel uploads of the next frame must not start until this trace has finished reading them.
+            streamingMgr.NoteTraceFinished(evStop[ev]);
+        }
+        const void *d_final = [&] {
+            GPUDDA::CpuScope postCpu("post");
+            GPUDDA::GpuScope postGpu("gpu.post", renderStream);
+            return postProcessor.Run(d_pixels, width, height, renderStream);
+        }();
         const auto tSubmit = tick();
         // Present: write the final image into the window's OpenGL texture (stays on the GPU).
         // The surface object is created once; creating and destroying it every frame is a driver hitch.
         {
+            GPUDDA::CpuScope presentCpu("present");
             cudaGraphicsMapResources(1, &presentResource, renderStream);
             cudaArray_t array = nullptr;
             cudaGraphicsSubResourceGetMappedArray(&array, presentResource, 0, 0);
@@ -554,18 +619,31 @@ int main(int argc, char **argv)
                 cudaCreateSurfaceObject(&presentSurface, &desc);
                 presentArray = array;
             }
-            GPUDDA::Graphics::PresentToSurface(d_final, presentSurface, width, height, renderStream);
+            {
+                GPUDDA::GpuScope presentGpu("gpu.present", renderStream);
+                GPUDDA::Graphics::PresentToSurface(d_final, presentSurface, width, height, renderStream);
+            }
             cudaGraphicsUnmapResources(1, &presentResource, renderStream);
         }
         const auto t3 = tick();
+        {
+        GPUDDA::CpuScope queryScope("gpu.query");
         if (evFrame > 0)
         {
+            const cudaError_t qs = cudaEventQuery(evStart[ev ^ 1]);
+            const cudaError_t qe = cudaEventQuery(evStop[ev ^ 1]);
+            if (qs == cudaErrorNotReady || qe == cudaErrorNotReady) cudaGetLastError();
+            else if (qs != cudaSuccess || qe != cudaSuccess) { /* leave the previous sample */ }
+            else
+            {
             float kernelMs = 0.0f;
             if (cudaEventElapsedTime(&kernelMs, evStart[ev ^ 1], evStop[ev ^ 1]) != cudaSuccess) kernelMs = 0.0f;
             lastKernelMs = kernelMs;
             if (monteCarlo && !mcRows.empty()) mcRows.back().kernel_ms = kernelMs;
             maxKernelMs = std::max(maxKernelMs, static_cast<double>(kernelMs));
             if (settledFrames > 0) settledKernelMs += kernelMs; else settledKernelMs = 0.0;
+            }
+        }
         }
         ++evFrame;
         maxUpdateMs = std::max(maxUpdateMs, ms(t0, t1));
@@ -578,10 +656,24 @@ int main(int argc, char **argv)
         // The stats walk every slot; refresh them only a few times a second outside capture mode.
         static GPUDDA::StreamingStats st;
         static uint32_t statsFrame = 0;
-        if (captureMode || monteCarlo || (statsFrame++ & 7u) == 0u) st = streamingMgr.GetStats();
+        if (captureMode || monteCarlo || (statsFrame++ & 7u) == 0u) {
+            GPUDDA::CpuScope statsScope("stream.stats");
+            st = streamingMgr.GetStats();
+        }
+        {
+            const GPUDDA::StreamFrameProfile& sp = streamingMgr.LastFrameProfile();
+            auto& fp = GPUDDA::FrameProfiler::Get();
+            fp.Counter("loaded", static_cast<double>(st.loaded));
+            fp.Counter("inflight", static_cast<double>(st.in_flight));
+            fp.Counter("queued", static_cast<double>(st.queued));
+            fp.Counter("integrated", static_cast<double>(sp.integrated));
+            fp.Counter("upload_kb", static_cast<double>(sp.upload_bytes) / 1024.0);
+            fp.Counter("speed", camUnitsPerSec);
+        }
 
         if (monteCarlo)
         {
+            GPUDDA::CpuScope captureScope("capture");
             McRow row;
             row.sample = mcSample;
             row.frame = mcFrame;
@@ -612,16 +704,25 @@ int main(int argc, char **argv)
             }
         }
 
-        Logger::getInstance().write("Streaming", "Loaded: ", st.loaded, "/", st.total_chunks, " (chunk LOD ",
-            st.loaded_per_lod[0], "/", st.loaded_per_lod[1], "/", st.loaded_per_lod[2], "/", st.loaded_per_lod[3],
-            "/", st.loaded_per_lod[4], "), In-flight: ", st.in_flight, ", Queued: ", st.queued);
-        Logger::getInstance().write("Voxel pool", st.pool_used_words * 4 / (1024 * 1024), " / ",
-            st.pool_total_words * 4 / (1024 * 1024), " MB, data bricks: ", st.data_bricks,
-            ", solid bricks: ", st.solid_bricks, ", starved: ", st.starved, ", LOD bias: ", st.lod_bias);
-        Logger::getInstance().write("Camera", cam_pos.x, ", ", cam_pos.y, ", ", cam_pos.z, "  speed x", speedScale);
+        {
+            GPUDDA::CpuScope hudScope("hud");
+            Logger::getInstance().write("Streaming", "Loaded: ", st.loaded, "/", st.total_chunks, " (chunk LOD ",
+                st.loaded_per_lod[0], "/", st.loaded_per_lod[1], "/", st.loaded_per_lod[2], "/", st.loaded_per_lod[3],
+                "/", st.loaded_per_lod[4], "), In-flight: ", st.in_flight, ", Queued: ", st.queued);
+            Logger::getInstance().write("Voxel pool", st.pool_used_words * 4 / (1024 * 1024), " / ",
+                st.pool_total_words * 4 / (1024 * 1024), " MB, data bricks: ", st.data_bricks,
+                ", solid bricks: ", st.solid_bricks, ", starved: ", st.starved, ", LOD bias: ", st.lod_bias);
+            Logger::getInstance().write("Camera", cam_pos.x, ", ", cam_pos.y, ", ", cam_pos.z, "  speed x", speedScale);
+            GPUDDA::GpuProfiler::Get().Resolve();
+            const char* slowName[1] = {};
+            float slowMs[1] = {};
+            if (GPUDDA::FrameProfiler::Get().LastFrame(slowName, slowMs, 1) > 0)
+                Logger::getInstance().write("Profile", slowName[0], " ", slowMs[0], " ms");
+        }
 
         if (captureMode)
         {
+            GPUDDA::CpuScope captureScope("capture");
             ++captureFrames;
             if (flyBegun && opts.hasFly && flyFrame < opts.flyFrames) ++flyFrame;
             if (!reached50 && st.loaded * 2 >= st.total_chunks) { reached50 = true; t50 = secondsSinceStart(); }
@@ -710,9 +811,16 @@ int main(int argc, char **argv)
     {
 		double frameTime = 0.0f;
         running = renderer.Render(frameTime);
-		Logger::getInstance().write("Frame time", std::to_string(frameTime * 1000.0f) + " ms");
-		Logger::getInstance().write("FPS", frameTime > 0.0 ? std::to_string(1.0 / frameTime) : std::string("0"));
-        Logger::getInstance().update();
+        {
+            GPUDDA::CpuScope tailScope("frame.tail");
+            Logger::getInstance().write("Frame time", std::to_string(frameTime * 1000.0f) + " ms");
+            Logger::getInstance().write("FPS", frameTime > 0.0 ? std::to_string(1.0 / frameTime) : std::string("0"));
+            Logger::getInstance().update();
+        }
+    }
+    if (GPUDDA::FrameProfiler::Get().DumpOnExit()) {
+        GPUDDA::FrameProfiler::Get().EndFrame();
+        DumpTimeline();
     }
     if (presentSurface) cudaDestroySurfaceObject(presentSurface);
     if (renderStream) cudaStreamDestroy(renderStream);
