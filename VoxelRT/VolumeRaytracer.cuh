@@ -384,12 +384,21 @@ namespace GPUDDA {
 	__device__ void VoxelCentre(const CascadeTable& table, int cascade, int lod, float3 hitRel,
 		float3 faceNormal, float3& centerRel, float3& gridCentre, float& voxelSize);
 
-	// Smoothed occupancy gradient around a voxel (5x5x5 neighbourhood, point-symmetric pairs; samples
-	// in a chunk of another LOD or without data are replaced by flat ground at the voxel's height).  Low bits: 0 when it is
-	// degenerate (no usable direction; the caller then falls back to the face normal), 1 when it is
-	// final, 2 when part of the neighbourhood had no data yet (valid now, but should not be cached).
-	// Bit 4: some samples were replaced (the voxel is next to a chunk border with a LOD or data seam).
+	// Smoothed occupancy gradient around a voxel (5x5x5 neighbourhood, point-symmetric pairs).
+	// A sample that falls in another chunk LOD, or outside this cascade's window, reads that
+	// neighbour's real voxels (the next coarser cascade when the point is outside the window).
+	// Nothing is invented: a flat-ground stand-in pulls every seam toward +Y and shows up as a
+	// band of wrong light.  On a face that touches a coarser LOD the gradient is taken at that
+	// coarser spacing, so both sides of the boundary share one slope.
+	// Low bits: 0 degenerate (caller uses the hit face), 1 final and cacheable, 2 valid for this
+	// frame but not cacheable (a chunk in the neighbourhood was not resident yet, or a sample
+	// had no data in any cascade).  Bit 4: the voxel sits on a LOD or cascade boundary.
+	// Bits 8..11: how many voxel-size doublings the coarser neighbour is (0 if none).
 	__device__ int VoxelNormal(const CascadeTable& table, int cascade, int lod, float3 gridCentre, float3& normal);
+
+	// Host check of the occupancy-gradient weights.  Returns false if a ramp is flattened the way
+	// the old border guess flattened it.
+	bool TestOccupancyNormal();
 
 	// Opt-in trace counters (Graphics::SetTraceStats).  Counts only: while enabled the atomics slow the
 	// kernel down, so frame times of a stats run are not representative.

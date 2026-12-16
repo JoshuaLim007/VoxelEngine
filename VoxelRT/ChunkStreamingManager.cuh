@@ -50,7 +50,6 @@
 #include <chrono>
 #include <cstdint>
 #include <condition_variable>
-#include <list>
 #include <memory>
 #include <mutex>
 #include <queue>
@@ -151,6 +150,9 @@ struct FreeRange { uint32_t start, length; };
 
 // A chunk's bricks are stored in blocks of at most this many words.
 constexpr uint32_t MAX_POOL_BLOCK_WORDS = 16384;
+// Largest LOD-0 chunk is 512 bricks * 1025 words, which is 35 blocks.  Fixed so a slot never
+// allocates its block list on the render thread.
+constexpr uint32_t kMaxSlotBlocks = 40;
 
 // A finished super-chunk build.
 struct ChunkBuildResult {
@@ -187,6 +189,26 @@ struct StreamingStats {
     uint32_t total_chunks = 0;               // chunks in all resident windows
 };
 
+// What the render thread spent inside one UpdateCamera + FlushUploads.  Filled every frame
+// from storage reserved at init, so reading it allocates nothing.
+struct StreamFrameProfile {
+    double wait_ms = 0;
+    double evict_ms = 0;
+    double scan_ms = 0;
+    double queue_ms = 0;
+    double integrate_ms = 0;
+    double upload_ms = 0;
+    double df_publish_ms = 0;
+    uint32_t evicted = 0;
+    uint32_t bulk_resets = 0;
+    uint32_t cascades_scanned = 0;
+    uint32_t integrated = 0;
+    uint32_t integrated_words = 0;
+    uint32_t deferred = 0;
+    uint32_t sync_pool_copies = 0;
+    uint64_t upload_bytes = 0;
+};
+
 // ============================================================
 // ChunkStreamingManager
 // ============================================================
@@ -210,6 +232,10 @@ public:
     // uploads changed GPU state.  Returns true if GPU data changed.
     bool FlushUploads();
 
+    // The uploads of this frame run on their own stream, so they overlap the kernel that is
+    // still drawing the previous frame.  The render stream must wait for them before it traces.
+    void JoinCopiesTo(cudaStream_t renderStream) const;
+
     // Blocking helper: pumps the streamer until every cascade-0 SC within `radius_sc`
     // (Chebyshev, in super-chunks) of the camera is resident, or the timeout hits.
     void WaitForInitialChunks(double cam_x, double cam_y, double cam_z,
@@ -221,6 +247,9 @@ public:
 
     StreamingStats GetStats() const;
 
+    // Breakdown of the UpdateCamera/FlushUploads that just ran.  Valid until the next UpdateCamera.
+    const StreamFrameProfile& LastFrameProfile() const { return frame_profile_; }
+
 private:
     VirtualMap<3> virtualMap;
 
@@ -231,7 +260,8 @@ private:
         int      lod = 0;
         // Pool storage: a chunk's bricks are split into blocks so that no allocation is larger
         // than MAX_POOL_BLOCK_WORDS (a fragmented pool can still hold a big chunk).
-        std::vector<FreeRange> blocks;
+        FreeRange blocks[kMaxSlotBlocks]{};
+        uint8_t  nblocks = 0;
         uint32_t words = 0;      // pool words held (sum over blocks)
         uint32_t data_bricks = 0;
         uint32_t solid_bricks = 0;
@@ -265,10 +295,16 @@ private:
         uint8_t*  d_dist_field  = nullptr;  // LR_TOTAL
         uint32_t* d_lowres_bits = nullptr;  // (LR_TOTAL + 31)/32
 
-        // Pinned (page-locked) host buffers.  Written only on the main thread; the GPU reads them
-        // through async DMA, so the next write waits for the copy.
+        // Pinned (page-locked) host buffers.  Written only on the main thread, except the distance
+        // field: the DF thread fills one of pin_df[] and the main thread DMAs the other.  The GPU
+        // reads them through async DMA, so a buffer is not rewritten until that copy's event fires.
         uint32_t* pin_cell_index = nullptr;
         uint8_t*  pin_dist_field = nullptr;
+        uint8_t*  pin_dist_alt   = nullptr;
+        uint8_t*  pin_df[2] = {nullptr, nullptr};
+        int       df_write = 0;       // pin_df index the DF thread may fill
+        int       df_ready = -1;      // pin_df index waiting for DMA, -1 if none
+        int       df_inflight = -1;   // pin_df index the GPU is currently reading
         uint32_t* pin_lr_bits    = nullptr;
         uint8_t*  pin_sc_lod     = nullptr;
         uint8_t*  pin_sc_dist    = nullptr;
@@ -290,6 +326,10 @@ private:
         std::vector<Slot>     slots;      // SC_TOTAL, main thread only
         std::vector<uint8_t>  sc_dirty;
         std::vector<uint32_t> dirty_list;
+        bool gpu_full_dirty = false;   // upload the whole cell grid in one copy (teleport / large slide)
+        // After a bulk reset the device grid was cleared in place.  Untouched pinned tiles still
+        // hold the old chunk, so a merged upload must not include them.
+        bool host_grid_stale = false;
         bool df_gpu_dirty = false;
         bool df_all_ones  = true;         // pinned DF holds the "no skipping" field
 
@@ -327,6 +367,8 @@ private:
     // ---- Per-frame state integration ----
     void IntegrateResult(ChunkBuildResult& result);
     void EvictSlot(Cascade& c, uint32_t phys);
+    void EvictSlots(Cascade& c, const uint32_t* phys, uint32_t count);
+    void BulkResetCascade(Cascade& c);
     void UploadGPUState();
     void WaitForPinnedCopies();
     uint32_t PhysicalSuperChunkIndex(const ChunkKey& key) const;
@@ -377,8 +419,15 @@ private:
     // ---- Brick pool: contiguous-range free list, in words, shared by all cascades ----
     uint32_t AllocContig(uint32_t count);   // returns base word or UINT32_MAX
     void     FreeContig (uint32_t base, uint32_t count);
+    void     FreeContigMany(std::vector<FreeRange>& extra);   // sorted merge, for a burst of frees
     void     FreeBlocks(Slot& s);
-    std::list<FreeRange>  free_ranges_;
+    std::vector<uint32_t> AcquireWords();
+    void ReleaseWords(std::vector<uint32_t>&& words);
+    void PushUpload(ChunkBuildResult&& result);
+    void DrainUploads();
+    std::vector<FreeRange> free_ranges_;
+    std::vector<FreeRange> freed_scratch_;
+    cudaStream_t copy_stream_ = nullptr;
     uint64_t pool_used_words_ = 0;
     uint32_t pool_words_ = POOL_WORDS;   // actual allocation (may be smaller if the GPU is short on memory)
     uint32_t* d_pool_ = nullptr;
@@ -409,9 +458,18 @@ private:
     std::condition_variable           build_queue_cv_;
 
     // ---- Completed build results (workers -> main thread) ----
-    std::queue<ChunkBuildResult> upload_queue_;
-    std::mutex                   upload_queue_mutex_;
-    std::list<ChunkBuildResult>  pending_results_; // drained, awaiting the per-frame budget
+    // Fixed ring, so a finished chunk does not allocate a queue node on either thread.
+    std::vector<ChunkBuildResult> upload_slots_;
+    size_t upload_head_ = 0, upload_tail_ = 0, upload_count_ = 0;
+    std::mutex                    upload_queue_mutex_;
+    std::condition_variable       upload_cv_;
+    std::vector<ChunkBuildResult> ready_;   // main thread, drained from the ring
+    size_t ready_begin_ = 0;
+    std::mutex word_pool_mu_;
+    std::vector<std::vector<uint32_t>> word_pool_;
+    std::vector<uint32_t> evict_list_;
+    std::vector<BuildRequest> queue_scratch_;
+    StreamFrameProfile frame_profile_{};
 
     // ---- Camera (main thread) ----
     double   cam_pos_[3] = {0.0, 0.0, 0.0};     // real position: windows, eviction, slot mapping

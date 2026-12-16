@@ -3,6 +3,7 @@
 
 #include "helper_math.h"
 #include <chrono>
+#include <cmath>
 #include <cuda_runtime.h>
 #include <atomic>
 #include <cstdint>
@@ -1365,10 +1366,20 @@ __device__ void VoxelCentre(const CascadeTable& table, int cascade, int lod, flo
                             (gridCentre.z - view.origin.z) * view.scale);
 }
 
-// Like VoxelSolidAt, for the normal's neighbourhood: 0 empty, 1 solid, 2 in a chunk of another LOD
-// (its occupancy is blockier or finer, so it would bend the normal along the chunk border),
-// 3 unknown (outside the window or in a super-chunk that has no data yet).
-__device__ int VoxelSampleAt(const CascadeTable& table, int cascade, int wantLod, float3 u)
+// One symmetric pair of the occupancy gradient.  `a` is the sample at +(x,y,z), `b` at the opposite
+// point; both are 0 (empty) or 1 (solid).  The weight is shared with TestOccupancyNormal.
+__host__ __device__ void AccumulateOccupancyPair(float3& g, int x, int y, int z, int a, int b)
+{
+    const float w = expf(-0.3f * (float)(x * x + y * y + z * z)) * (float)(a - b);
+    g.x -= (float)x * w;
+    g.y -= (float)y * w;
+    g.z -= (float)z * w;
+}
+
+// Occupancy of whatever chunk actually lives at `u` in this cascade, at that chunk's own LOD.
+// 0 empty, 1 solid, -1 outside the resident window, -2 the super-chunk has no data yet.
+// On 0/1, *outLod receives the chunk LOD when outLod is not null.
+__device__ int SampleResidentOccupancy(const CascadeTable& table, int cascade, float3 u, int* outLod)
 {
     const CascadeView& view = table.view[cascade];
     const int factor = (int)table.brick_dim;
@@ -1378,18 +1389,20 @@ __device__ int VoxelSampleAt(const CascadeTable& table, int cascade, int wantLod
     const int cz = (int)floorf(u.z * invCell);
     const int3 dims = table.dims;
     if ((unsigned)cx >= (unsigned)dims.x || (unsigned)cy >= (unsigned)dims.y || (unsigned)cz >= (unsigned)dims.z)
-        return 3;
+        return -1;
     const int tx = WrapCell(cx + view.cell_offset.x, dims.x);
     const int ty = WrapCell(cy + view.cell_offset.y, dims.y);
     const int tz = WrapCell(cz + view.cell_offset.z, dims.z);
     const uint32_t idx = GetSampleIndex(tx, ty, tz, dims.x, dims.y);
-    if (view.sc_dist[idx / CELLS_PER_SC_TILE] & SC_NOT_RESIDENT) return 3;
-    const int lod = (int)view.sc_lod[idx / CELLS_PER_SC_TILE];
-    if (lod != wantLod) return 2;
+    const uint32_t sc = idx / CELLS_PER_SC_TILE;
+    if (view.sc_dist[sc] & SC_NOT_RESIDENT) return -2;
+    const int lod = (int)view.sc_lod[sc];
+    if (outLod) *outLod = lod;
     if (((view.occupancy[idx >> 5] >> (idx & 31)) & 1u) == 0u) return 0;
     const uint32_t slot = view.indices[idx];
     if (slot == BRICK_SOLID) return 1;
     if (slot == BRICK_EMPTY) return 0;
+
     const int bd = factor >> lod;
     const float inv = 1.0f / (float)(1 << lod);
     const int vx = min(max((int)floorf((u.x - (float)(cx * factor)) * inv), 0), bd - 1);
@@ -1399,43 +1412,174 @@ __device__ int VoxelSampleAt(const CascadeTable& table, int cascade, int wantLod
     return (int)((table.pool[(size_t)slot + 1 + (vi >> 5)] >> (vi & 31)) & 1u);
 }
 
-__device__ int VoxelNormal(const CascadeTable& table, int cascade, int lod, float3 gridCentre, float3& normal)
+// Point `u` of `cascade` expressed in `dst`'s grid.  Both origins are the camera, so the scale
+// ratio is exact and does not depend on where the camera sits in the world.
+__device__ float3 MapCascadeGrid(const CascadeTable& table, int cascade, float3 u, int dst)
 {
-    const float vsU = (float)(1 << lod);
-    // The normal is the direction away from the solid neighbours (negative occupancy gradient).
-    // Samples are taken in point-symmetric pairs (o, -o).  Samples in a chunk of another LOD or without
-    // data are replaced by a flat-ground prior (see below), so chunk and cascade borders do not show.
+    const CascadeView& src = table.view[cascade];
+    const CascadeView& to = table.view[dst];
+    const float s = src.scale / to.scale;
+    return make_float3(to.origin.x + (u.x - src.origin.x) * s,
+                       to.origin.y + (u.y - src.origin.y) * s,
+                       to.origin.z + (u.z - src.origin.z) * s);
+}
+
+// 0/1 from this cascade, or from the next coarser one that actually has the point.
+// `transient` is set when a not-yet-resident chunk was skipped: the answer changes once it arrives.
+__device__ int SampleOccupancy(const CascadeTable& table, int cascade, float3 u, bool& transient)
+{
+    const int s = SampleResidentOccupancy(table, cascade, u, nullptr);
+    if (s >= 0) return s;
+    if (s == -2) transient = true;
+    for (int c = cascade + 1; c < table.count; ++c)
+    {
+        const int sc = SampleResidentOccupancy(table, c, MapCascadeGrid(table, cascade, u, c), nullptr);
+        if (sc >= 0) return sc;
+        if (sc == -2) transient = true;
+    }
+    return -1;
+}
+
+// lod+cascade of the chunk that owns `u`, walking outward past windows and streaming holes.
+// -1 when no cascade has the point.  A hole along the way marks `transient`.
+__device__ int ResidentShift(const CascadeTable& table, int cascade, float3 u, bool& transient)
+{
+    for (int c = cascade; c < table.count; ++c)
+    {
+        const float3 uc = c == cascade ? u : MapCascadeGrid(table, cascade, u, c);
+        int lod = 0;
+        const int s = SampleResidentOccupancy(table, c, uc, &lod);
+        if (s == -2) { transient = true; continue; }
+        if (s < 0) continue;
+        return lod + c;
+    }
+    return -1;
+}
+
+__device__ float3 GatherOccupancyGradient(const CascadeTable& table, int cascade, float3 gridCentre, float step,
+                                          bool& incomplete, bool& transient)
+{
     float3 g = make_float3(0.0f, 0.0f, 0.0f);
-    bool incomplete = false, seam = false;
     for (int z = -2; z <= 2; ++z)
         for (int y = -2; y <= 2; ++y)
             for (int x = -2; x <= 2; ++x)
             {
-                // One offset of each pair: the half-space after the centre in (z, y, x) order.
                 if (z < 0 || (z == 0 && (y < 0 || (y == 0 && x <= 0)))) continue;
-                int a = VoxelSampleAt(table, cascade, lod, make_float3(gridCentre.x + x * vsU, gridCentre.y + y * vsU, gridCentre.z + z * vsU));
-                int b = VoxelSampleAt(table, cascade, lod, make_float3(gridCentre.x - x * vsU, gridCentre.y - y * vsU, gridCentre.z - z * vsU));
-                if (a == 3 || b == 3) incomplete = true;
-                if (a > 1 || b > 1)
-                {
-                    // A sample that cannot be trusted is replaced by flat ground continuing at this voxel's
-                    // height (solid below, empty above; at the same height it mirrors the other sample).
-                    // Dropping the pair instead leaves a lopsided set of samples, which tilts the normal
-                    // sideways along chunk and cascade borders.
-                    seam = true;
-                    const int pa = y < 0 ? 1 : 0, pb = y > 0 ? 1 : 0;
-                    if (a > 1 && b > 1) { a = pa; b = pb; }
-                    else if (a > 1) a = y == 0 ? b : pa;
-                    else b = y == 0 ? a : pb;
-                }
-                const float w = __expf(-0.3f * (float)(x * x + y * y + z * z)) * (float)(a - b);
-                g.x -= x * w; g.y -= y * w; g.z -= z * w;
+                const float3 d = make_float3((float)x * step, (float)y * step, (float)z * step);
+                bool ta = false, tb = false;
+                const int a = SampleOccupancy(table, cascade, gridCentre + d, ta);
+                const int b = SampleOccupancy(table, cascade, gridCentre - d, tb);
+                if (a < 0 || b < 0) { incomplete = true; continue; }
+                if (ta || tb) transient = true;
+                AccumulateOccupancyPair(g, x, y, z, a, b);
             }
+    return g;
+}
+
+__device__ __noinline__ int VoxelNormal(const CascadeTable& table, int cascade, int lod, float3 gridCentre, float3& normal)
+{
+    const float vsU = (float)(1 << lod);
+    const int selfShift = lod + cascade;
+    int maxDelta = 0;
+    bool seam = false, transient = false;
+    const float3 axis[3] = {
+        make_float3(vsU, 0.0f, 0.0f), make_float3(0.0f, vsU, 0.0f), make_float3(0.0f, 0.0f, vsU) };
+    for (int a = 0; a < 3; ++a)
+        for (int s = -1; s <= 1; s += 2)
+        {
+            bool t = false;
+            const int shift = ResidentShift(table, cascade, gridCentre + axis[a] * (float)s, t);
+            if (t) transient = true;
+            if (shift < 0 || shift != selfShift) seam = true;
+            if (shift > selfShift) maxDelta = max(maxDelta, shift - selfShift);
+        }
+    // A 16x coarser neighbour is already a different surface; past that the wide kernel stops
+    // describing this voxel and only adds noise (and work).
+    if (maxDelta > 4) maxDelta = 4;
+
+    bool incomplete = false;
+    float3 g = GatherOccupancyGradient(table, cascade, gridCentre, vsU, incomplete, transient);
+    // Face of a coarser chunk: sample at the coarser voxel size.  That is the kernel the other
+    // side evaluates natively, so the two slopes meet instead of one of them snapping to a
+    // staircase face or to a made-up horizontal.
+    if (seam && maxDelta > 0)
+    {
+        bool coarseIncomplete = false;
+        const float3 gCoarse = GatherOccupancyGradient(table, cascade, gridCentre, vsU * (float)(1 << maxDelta),
+                                                      coarseIncomplete, transient);
+        if (dot(gCoarse, gCoarse) > 1e-6f) g = gCoarse;
+        incomplete = incomplete || coarseIncomplete;
+    }
+
+    const int flags = (seam ? 4 : 0) | (maxDelta << 8);
     const float len2 = dot(g, g);
-    const int flags = seam ? 4 : 0;
     if (len2 <= 1e-6f) return flags;
     normal = g * rsqrtf(len2);
-    return (incomplete ? 2 : 1) | flags;
+    return ((incomplete || transient) ? 2 : 1) | flags;
+}
+
+bool TestOccupancyNormal()
+{
+    auto gather = [](auto sample, int step, float3& n) {
+        float3 g = make_float3(0.0f, 0.0f, 0.0f);
+        for (int z = -2; z <= 2; ++z)
+            for (int y = -2; y <= 2; ++y)
+                for (int x = -2; x <= 2; ++x)
+                {
+                    if (z < 0 || (z == 0 && (y < 0 || (y == 0 && x <= 0)))) continue;
+                    const int a = sample(x * step, y * step, z * step);
+                    const int b = sample(-x * step, -y * step, -z * step);
+                    if (a < 0 || b < 0) continue;
+                    AccumulateOccupancyPair(g, x, y, z, a, b);
+                }
+        const float len2 = g.x * g.x + g.y * g.y + g.z * g.z;
+        if (len2 <= 1e-6f) return false;
+        const float inv = 1.0f / std::sqrt(len2);
+        n = make_float3(g.x * inv, g.y * inv, g.z * inv);
+        return true;
+    };
+    // The old border rule: a sample past the chunk edge becomes flat ground (solid below, empty above).
+    auto gatherPrior = [](auto sample, float3& n) {
+        float3 g = make_float3(0.0f, 0.0f, 0.0f);
+        for (int z = -2; z <= 2; ++z)
+            for (int y = -2; y <= 2; ++y)
+                for (int x = -2; x <= 2; ++x)
+                {
+                    if (z < 0 || (z == 0 && (y < 0 || (y == 0 && x <= 0)))) continue;
+                    int a = sample(x, y, z), b = sample(-x, -y, -z);
+                    if (a > 1 || b > 1)
+                    {
+                        const int pa = y < 0 ? 1 : 0, pb = y > 0 ? 1 : 0;
+                        if (a > 1 && b > 1) { a = pa; b = pb; }
+                        else if (a > 1) a = y == 0 ? b : pa;
+                        else b = y == 0 ? a : pb;
+                    }
+                    AccumulateOccupancyPair(g, x, y, z, a, b);
+                }
+        const float len2 = g.x * g.x + g.y * g.y + g.z * g.z;
+        if (len2 <= 1e-6f) return false;
+        const float inv = 1.0f / std::sqrt(len2);
+        n = make_float3(g.x * inv, g.y * inv, g.z * inv);
+        return true;
+    };
+
+    float3 n{};
+    const auto flat = [](int, int y, int) { return y <= 0 ? 1 : 0; };
+    const auto ramp = [](int x, int y, int) { return y <= x ? 1 : 0; };
+    if (!gather(flat, 1, n) || n.y < 0.95f || fabsf(n.x) > 0.05f || fabsf(n.z) > 0.05f) return false;
+    if (!gather(ramp, 1, n) || n.x > -0.6f || n.y < 0.6f || fabsf(n.z) > 0.05f) return false;
+    float3 wide{};
+    if (!gather(ramp, 2, wide) || fabsf(wide.x - n.x) > 0.02f || fabsf(wide.y - n.y) > 0.02f) return false;
+
+    // The +X half belongs to the next chunk, but it is the same ramp.  Reading it keeps the slope;
+    // pretending it is flat ground stands the normal almost straight up.
+    const auto border = [](int x, int y, int) { return x >= 1 ? 2 : (y <= x ? 1 : 0); };
+    float3 prior{};
+    if (!gatherPrior(border, prior) || prior.y < 0.95f) return false;
+    const auto borderReal = [](int x, int y, int) { return y <= x ? 1 : 0; };
+    float3 real{};
+    if (!gather(borderReal, 1, real) || fabsf(real.x - n.x) > 0.02f || real.y > prior.y - 0.15f) return false;
+    return true;
 }
 
 RayTraceResults<float3> VoxelRaytracer3D::Raytrace(std::vector<float3> origin, std::vector<float3> ray)

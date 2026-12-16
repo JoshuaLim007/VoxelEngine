@@ -77,7 +77,8 @@ namespace GPUDDA
 			double3 camera_world,
 			float3 camera_fwd,
 			float3 camera_up,
-			float3 camera_right);
+			float3 camera_right,
+			cudaStream_t stream = 0);
 	}
 }
 #endif

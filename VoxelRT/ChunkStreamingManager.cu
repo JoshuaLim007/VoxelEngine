@@ -42,6 +42,7 @@ ChunkStreamingManager::~ChunkStreamingManager() {
     // Shut down worker threads
     shutdown_.store(true, std::memory_order_relaxed);
     build_queue_cv_.notify_all();
+    upload_cv_.notify_all();
     for (auto& t : workers_) {
         if (t.joinable()) t.join();
     }
@@ -56,6 +57,7 @@ ChunkStreamingManager::~ChunkStreamingManager() {
     if (df_thread_.joinable()) df_thread_.join();
 
     cudaDeviceSynchronize();
+    if (copy_stream_) cudaStreamDestroy(copy_stream_);
     if (pinned_copies_done_) cudaEventDestroy(pinned_copies_done_);
     if (pin_staging_) cudaFreeHost(pin_staging_);
     if (d_pool_) { cudaFree(d_pool_); d_pool_ = nullptr; }
@@ -70,6 +72,9 @@ void ChunkStreamingManager::FreeCascade(Cascade& c) {
     if (c.d_lowres_bits) cudaFree(c.d_lowres_bits);
     if (c.pin_cell_index) cudaFreeHost(c.pin_cell_index);
     if (c.pin_dist_field) cudaFreeHost(c.pin_dist_field);
+    if (c.pin_dist_alt) cudaFreeHost(c.pin_dist_alt);
+    c.pin_df[0] = nullptr;
+    c.pin_df[1] = nullptr;
     if (c.pin_lr_bits)    cudaFreeHost(c.pin_lr_bits);
     if (c.pin_sc_lod)     cudaFreeHost(c.pin_sc_lod);
     if (c.pin_sc_dist)    cudaFreeHost(c.pin_sc_dist);
@@ -77,7 +82,7 @@ void ChunkStreamingManager::FreeCascade(Cascade& c) {
     if (c.pin_col_top)    cudaFreeHost(c.pin_col_top);
     c.d_col_top = nullptr; c.pin_col_top = nullptr;
     c.d_cell_index = nullptr; c.d_sc_lod = nullptr; c.d_sc_dist = nullptr; c.d_dist_field = nullptr; c.d_lowres_bits = nullptr;
-    c.pin_cell_index = nullptr; c.pin_dist_field = nullptr; c.pin_lr_bits = nullptr; c.pin_sc_lod = nullptr; c.pin_sc_dist = nullptr;
+    c.pin_cell_index = nullptr; c.pin_dist_field = nullptr; c.pin_dist_alt = nullptr; c.pin_lr_bits = nullptr; c.pin_sc_lod = nullptr; c.pin_sc_dist = nullptr;
 }
 
 // Device + pinned buffers of one cascade, all empty.  Returns false (leaving nothing allocated)
@@ -95,6 +100,7 @@ bool ChunkStreamingManager::AllocateCascade(Cascade& c) {
     ok = ok && cudaMalloc(reinterpret_cast<void**>(&c.d_lowres_bits), lr_bits_bytes) == cudaSuccess;
     ok = ok && cudaMallocHost(reinterpret_cast<void**>(&c.pin_cell_index), indices_bytes) == cudaSuccess;
     ok = ok && cudaMallocHost(reinterpret_cast<void**>(&c.pin_dist_field), df_bytes) == cudaSuccess;
+    ok = ok && cudaMallocHost(reinterpret_cast<void**>(&c.pin_dist_alt), df_bytes) == cudaSuccess;
     ok = ok && cudaMallocHost(reinterpret_cast<void**>(&c.pin_lr_bits),    lr_bits_bytes) == cudaSuccess;
     ok = ok && cudaMallocHost(reinterpret_cast<void**>(&c.pin_sc_lod),     SC_TOTAL) == cudaSuccess;
     ok = ok && cudaMallocHost(reinterpret_cast<void**>(&c.pin_sc_dist),    SC_TOTAL) == cudaSuccess;
@@ -113,8 +119,11 @@ bool ChunkStreamingManager::AllocateCascade(Cascade& c) {
     cudaMemset(c.d_dist_field, 0x01, df_bytes);          // dist = 1: no skipping through unloaded space
     cudaMemset(c.d_lowres_bits, 0x00, lr_bits_bytes);    // all empty
 
+    c.pin_df[0] = c.pin_dist_field;
+    c.pin_df[1] = c.pin_dist_alt;
     std::memset(c.pin_cell_index, 0xFF, indices_bytes);
     std::memset(c.pin_dist_field, 0x01, df_bytes);
+    std::memset(c.pin_dist_alt, 0x01, df_bytes);
     std::memset(c.pin_lr_bits,    0x00, lr_bits_bytes);
     std::memset(c.pin_sc_lod,     0x00, SC_TOTAL);
     std::memset(c.pin_sc_dist,    SC_NOT_RESIDENT, SC_TOTAL);
@@ -128,6 +137,9 @@ bool ChunkStreamingManager::AllocateCascade(Cascade& c) {
     c.sc_top.assign(SC_TOTAL, INT32_MIN);
     c.sc_dirty.assign(SC_TOTAL, 0u);
     c.slots.assign(SC_TOTAL, Slot{});
+    c.pending.reserve(SC_TOTAL);
+    c.dirty_list.reserve(SC_TOTAL);
+    c.df_result.reserve(LR_TOTAL);
     return true;
 }
 
@@ -139,8 +151,10 @@ bool ChunkStreamingManager::AllocateCascade(Cascade& c) {
 void ChunkStreamingManager::BuildSuperChunkDistance(const Cascade& c, uint8_t* out) {
     constexpr uint8_t kCap = 63;
     std::memset(out, kCap, SC_TOTAL);
-    std::vector<uint16_t> queue;
-    queue.reserve(SC_TOTAL);
+    // Reused across frames: this runs on the render thread whenever a chunk's load state changes.
+    static std::vector<uint16_t> queue;
+    queue.clear();
+    if (queue.capacity() < SC_TOTAL) queue.reserve(SC_TOTAL);
     for (uint32_t t = 0; t < SC_TOTAL; ++t) {
         if (!c.sc_loaded[t] || c.sc_nonempty[t]) {
             out[t] = 0;
@@ -217,7 +231,8 @@ void ChunkStreamingManager::RebuildColumnTops() {
         }
         c.content_top = contentTop;
         cudaMemcpyAsync(c.d_col_top, c.pin_col_top, static_cast<size_t>(WORLD_SC_X) * WORLD_SC_Z * sizeof(int32_t),
-                        cudaMemcpyHostToDevice, 0);
+                        cudaMemcpyHostToDevice, copy_stream_);
+        frame_profile_.upload_bytes += static_cast<uint64_t>(WORLD_SC_X) * WORLD_SC_Z * sizeof(int32_t);
     }
 }
 // ============================================================
@@ -259,8 +274,18 @@ void ChunkStreamingManager::Init(uint32_t cascade_count) {    cascade_count = st
             std::abort();
         }
     }
+    free_ranges_.reserve(4096);
     free_ranges_.push_back({0u, pool_words_});
+    upload_slots_.resize(MAX_QUEUED_CHUNKS + MAX_WORKER_THREADS + 8);
+    ready_.reserve(upload_slots_.size() * 2);
+    evict_list_.reserve(SC_TOTAL);
+    queue_scratch_.reserve(MAX_QUEUED_CHUNKS + 8);
     cudaEventCreateWithFlags(&pinned_copies_done_, cudaEventDisableTiming);
+    if (cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking) != cudaSuccess) {
+        cudaGetLastError();
+        copy_stream_ = nullptr;   // default stream: correct, but copies wait behind the previous kernel
+    }
+    freed_scratch_.reserve(static_cast<size_t>(SC_TOTAL) * 2);
     if (cudaMallocHost(reinterpret_cast<void**>(&pin_staging_), static_cast<size_t>(STAGING_WORDS) * sizeof(uint32_t)) != cudaSuccess) {
         cudaGetLastError();
         pin_staging_ = nullptr;   // fall back to synchronous pool copies
@@ -451,6 +476,11 @@ float ChunkStreamingManager::ChunkPriority(const ChunkKey& key, float distance, 
 }
 
 // ============================================================
+void ChunkStreamingManager::JoinCopiesTo(cudaStream_t renderStream) const {
+    if (pinned_copy_pending_ && pinned_copies_done_)
+        cudaStreamWaitEvent(renderStream, pinned_copies_done_, 0);
+}
+
 void ChunkStreamingManager::WaitForPinnedCopies() {
     if (!pinned_copy_pending_) return;
     // Only the copies out of the pinned buffers must be done before they are rewritten: waiting on
@@ -459,6 +489,8 @@ void ChunkStreamingManager::WaitForPinnedCopies() {
     cudaEventSynchronize(pinned_copies_done_);
     pinned_copy_pending_ = false;
     staging_used_ = 0;
+    std::lock_guard<std::mutex> lk(df_mutex_);
+    for (Cascade& c : cascades_) c.df_inflight = -1;
 }
 
 void ChunkStreamingManager::InvalidateDistanceField(Cascade& c) {
@@ -469,11 +501,16 @@ void ChunkStreamingManager::InvalidateDistanceField(Cascade& c) {
         ++c.df_epoch;
         c.df_rebuild_requested = true;
         c.df_result_ready = false;
+        c.df_ready = -1;   // a field already sitting in a pinned buffer is stale
     }
     if (!c.df_all_ones) {
-        std::memset(c.pin_dist_field, 1, LR_TOTAL);
+        // Device memset is ordered before this frame's kernel.  Filling the pinned copy on the
+        // CPU here was a full-grid stall on every eviction burst (a teleport used to do it once
+        // per cascade, on the render thread).
+        cudaMemsetAsync(c.d_dist_field, 0x01, LR_TOTAL, copy_stream_);
         c.df_all_ones = true;
-        c.df_gpu_dirty = true;
+        c.df_gpu_dirty = false;
+        frame_profile_.upload_bytes += LR_TOTAL;
     }
     df_cv_.notify_one();
 }
@@ -525,7 +562,10 @@ void ChunkStreamingManager::ScanCascade(Cascade& c, std::vector<BuildRequest>& o
 
 // ============================================================
 void ChunkStreamingManager::UpdateCamera(double cam_x, double cam_y, double cam_z, float3 cam_fwd) {
+    frame_profile_ = {};
+    const auto wait0 = std::chrono::steady_clock::now();
     WaitForPinnedCopies();
+    frame_profile_.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wait0).count();
     ++frame_;
     UpdatePoolPressure();
 
@@ -567,22 +607,37 @@ void ChunkStreamingManager::UpdateCamera(double cam_x, double cam_y, double cam_
     }
 
     // Windows follow the camera; evict resident chunks that left theirs.
+    const auto evict0 = std::chrono::steady_clock::now();
     for (Cascade& c : cascades_) {
         int64_t f[3];
         for (int a = 0; a < 3; ++a)
             f[a] = static_cast<int64_t>(std::floor(cam_pos_[a] / c.sc_size));
         const bool changed = !c.window_valid || f[0] != c.floor_[0] || f[1] != c.floor_[1] || f[2] != c.floor_[2];
         if (!changed) continue;
+        int64_t shift[3];
+        for (int a = 0; a < 3; ++a) {
+            const int64_t d = f[a] - c.floor_[a];
+            shift[a] = d < 0 ? -d : d;
+        }
+        // A jump of a whole window shares no slots with the old one.  Per-slot eviction would
+        // walk every brick of every chunk and take the occupancy lock thousands of times.
+        const bool disjoint = c.window_valid &&
+            (shift[0] >= kWindow[0] || shift[1] >= kWindow[1] || shift[2] >= kWindow[2]);
         for (int a = 0; a < 3; ++a) c.floor_[a] = f[a];
         c.window_valid = true;
         c.col_tops_dirty = true;
         col_tops_dirty_ = true;
         c.scanned = false;   // new chunks entered the window: look at them now
-        for (uint32_t phys = 0; phys < SC_TOTAL; ++phys) {
-            Slot& s = c.slots[phys];
-            if (s.loaded && !IsWithinStreamBounds(s.key)) EvictSlot(c, phys);
+        if (disjoint) BulkResetCascade(c);
+        else {
+            evict_list_.clear();
+            for (uint32_t phys = 0; phys < SC_TOTAL; ++phys)
+                if (c.slots[phys].loaded && !IsWithinStreamBounds(c.slots[phys].key))
+                    evict_list_.push_back(phys);
+            EvictSlots(c, evict_list_.data(), static_cast<uint32_t>(evict_list_.size()));
         }
     }
+    frame_profile_.evict_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - evict0).count();
 
     // Stop builds that are no longer useful.
     {
@@ -595,6 +650,7 @@ void ChunkStreamingManager::UpdateCamera(double cam_x, double cam_y, double cam_
     // Scan cascades that may have new work: the camera moved noticeably, the LOD bias changed, or
     // there is something to look at again (a chunk to refine, a pool refusal to retry).  Every cascade
     // keeps its own candidate heap, so a finer cascade can never starve a coarser one.
+    const auto scan0 = std::chrono::steady_clock::now();
     for (Cascade& c : cascades_) {
         const double thr = c.sc_size * kRescanFraction;
         const double dx = std::fabs(pred_pos_[0] - c.scan_cam[0]);
@@ -606,6 +662,7 @@ void ChunkStreamingManager::UpdateCamera(double cam_x, double cam_y, double cam_
                            (vel_zero_ && (dx > 0.0 || dy > 0.0 || dz > 0.0));
         const bool look_again = c.backlog && c.pending.empty() && frame_ >= c.next_backlog_scan;
         if (!(moved || look_again || c.scan_bias != lod_bias_)) continue;
+        ++frame_profile_.cascades_scanned;
 
         c.backlog = false;
         c.pending.clear();
@@ -616,15 +673,16 @@ void ChunkStreamingManager::UpdateCamera(double cam_x, double cam_y, double cam_
         c.scan_bias = lod_bias_;
         c.next_backlog_scan = frame_ + 4;
     }
+    frame_profile_.scan_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - scan0).count();
 
     // Re-score the queued (not yet building) requests with the new camera, drop the stale ones,
     // then let the best candidates of all cascades take the free places (and the places of
     // queued requests that rank lower).  A request's LOD follows the camera until a worker
     // picks it up.
+    const auto queue0 = std::chrono::steady_clock::now();
     {
         std::lock_guard<std::mutex> lk(build_queue_mutex_);
-        std::vector<BuildRequest> kept;
-        kept.reserve(MAX_QUEUED_CHUNKS + 1);
+        queue_scratch_.clear();
         while (!build_queue_.empty()) {
             BuildRequest req = build_queue_.top();
             build_queue_.pop();
@@ -649,14 +707,14 @@ void ChunkStreamingManager::UpdateCamera(double cam_x, double cam_y, double cam_
             req.priority = ChunkPriority(req.key, dist, req.first_load);
             auto it = in_flight_.find(req.key);
             if (it != in_flight_.end()) it->second.lod = req.lod;
-            kept.push_back(req);
+            queue_scratch_.push_back(req);
         }
 
         // Places left for queued requests: the rest is building or waiting for integration.
-        const size_t others = in_flight_.size() - kept.size();
+        const size_t others = in_flight_.size() - queue_scratch_.size();
         const size_t limit = MAX_QUEUED_CHUNKS > others ? MAX_QUEUED_CHUNKS - others : 0;
         const auto weaker = [](const BuildRequest& a, const BuildRequest& b) { return a.priority < b.priority; };
-        std::sort(kept.begin(), kept.end(), weaker);   // weakest first
+        std::sort(queue_scratch_.begin(), queue_scratch_.end(), weaker);   // weakest first
 
         while (true) {
             Cascade* best = nullptr;
@@ -665,8 +723,8 @@ void ChunkStreamingManager::UpdateCamera(double cam_x, double cam_y, double cam_
                     best = &c;
             if (!best) break;
 
-            const bool full = kept.size() >= limit;
-            if (full && (kept.empty() || best->pending.front().priority <= kept.front().priority)) break;
+            const bool full = queue_scratch_.size() >= limit;
+            if (full && (queue_scratch_.empty() || best->pending.front().priority <= queue_scratch_.front().priority)) break;
 
             BuildRequest req = best->pending.front();
             std::pop_heap(best->pending.begin(), best->pending.end());
@@ -690,60 +748,83 @@ void ChunkStreamingManager::UpdateCamera(double cam_x, double cam_y, double cam_
 
             if (full) {
                 // Make room: the weakest queued request goes back to its cascade's candidates.
-                Cascade& back = cascades_[kept.front().key.c];
-                in_flight_.erase(kept.front().key);
-                back.pending.push_back(kept.front());
+                Cascade& back = cascades_[queue_scratch_.front().key.c];
+                in_flight_.erase(queue_scratch_.front().key);
+                back.pending.push_back(queue_scratch_.front());
                 std::push_heap(back.pending.begin(), back.pending.end());
-                kept.erase(kept.begin());
+                queue_scratch_.erase(queue_scratch_.begin());
             }
-            kept.insert(std::lower_bound(kept.begin(), kept.end(), req, weaker), req);
+            queue_scratch_.insert(std::lower_bound(queue_scratch_.begin(), queue_scratch_.end(), req, weaker), req);
             in_flight_[req.key] = { req.lod };
         }
 
-        for (const auto& req : kept) build_queue_.push(req);
+        for (const auto& req : queue_scratch_) build_queue_.push(req);
     }
+    frame_profile_.queue_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - queue0).count();
     build_queue_cv_.notify_all();
 }
 
 // ============================================================
 bool ChunkStreamingManager::FlushUploads() {
+    const auto wait0 = std::chrono::steady_clock::now();
     WaitForPinnedCopies();
+    frame_profile_.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wait0).count();
 
-    {
-        std::lock_guard<std::mutex> lk(upload_queue_mutex_);
-        while (!upload_queue_.empty()) {
-            pending_results_.push_back(std::move(upload_queue_.front()));
-            upload_queue_.pop();
-        }
-    }
+    DrainUploads();
 
     uint32_t chunks = 0;
     uint64_t words = 0;
     const auto flush_start = std::chrono::steady_clock::now();
-    while (!pending_results_.empty() && chunks < MAX_INTEGRATE_CHUNKS_PER_FRAME &&
+    while (ready_begin_ < ready_.size() && chunks < MAX_INTEGRATE_CHUNKS_PER_FRAME &&
            (chunks == 0 || (words < MAX_INTEGRATE_WORDS_PER_FRAME &&
                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - flush_start).count()
                                 < INTEGRATE_BUDGET_MS))) {
-        ChunkBuildResult r = std::move(pending_results_.front());
-        pending_results_.pop_front();
+        ChunkBuildResult& r = ready_[ready_begin_];
+        const uint32_t word_count = static_cast<uint32_t>(r.data.words.size());
+        // One chunk always fits in an empty staging buffer.  If this one does not fit beside what
+        // is already queued, leave it for the next frame instead of falling back to a synchronous
+        // copy (that copy waits until the in-flight render kernel finishes).
+        if (pin_staging_ && word_count > 0 && word_count <= STAGING_WORDS &&
+            staging_used_ + word_count > STAGING_WORDS) {
+            ++frame_profile_.deferred;
+            break;
+        }
 
+        ++ready_begin_;
         // The key stays owned until its result is consumed, so a stale result can
         // never race a newer request for the same chunk.
         in_flight_.erase(r.key);
-        if (r.canceled || !camera_valid_ || !IsWithinStreamBounds(r.key)) continue;
+        if (r.canceled || !camera_valid_ || !IsWithinStreamBounds(r.key)) {
+            ReleaseWords(std::move(r.data.words));
+            continue;
+        }
 
         const Slot& s = cascades_[r.key.c].slots[PhysicalSuperChunkIndex(r.key)];
         const bool resident = s.loaded && s.key == r.key;
         if (resident) {
-            if (r.lod == s.lod) continue;
-            if (!LodAcceptable(LodFloat(ChunkDistance(r.key)), r.key.c, IsCoveredByFinerCascade(r.key), r.lod)) continue;
+            if (r.lod == s.lod ||
+                !LodAcceptable(LodFloat(ChunkDistance(r.key)), r.key.c, IsCoveredByFinerCascade(r.key), r.lod)) {
+                ReleaseWords(std::move(r.data.words));
+                continue;
+            }
         }
         IntegrateResult(r);
+        ReleaseWords(std::move(r.data.words));
         ++chunks;
-        words += r.data.words.size();
+        words += word_count;
     }
+    frame_profile_.integrate_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - flush_start).count();
+    frame_profile_.integrated += chunks;
+    frame_profile_.integrated_words += static_cast<uint32_t>(words);
 
+    const auto upload0 = std::chrono::steady_clock::now();
     UploadGPUState();
+    frame_profile_.upload_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - upload0).count();
+
+    if (ready_begin_ == ready_.size()) {
+        ready_.clear();
+        ready_begin_ = 0;
+    }
     return chunks > 0;
 }
 
@@ -890,10 +971,7 @@ void ChunkStreamingManager::WorkerThread() {
             building_.erase(req.key);
             cancel_requested_.erase(req.key);
         }
-        {
-            std::lock_guard<std::mutex> lk(upload_queue_mutex_);
-            upload_queue_.push(std::move(result));
-        }
+        PushUpload(std::move(result));
     }
 }
 
@@ -901,6 +979,7 @@ ChunkBuildResult ChunkStreamingManager::BuildChunk(const ChunkKey& key, int lod)
     ChunkBuildResult result;
     result.key = key;
     result.lod = lod;
+    result.data.words = AcquireWords();
     // Keys carry the window offset; the generator works in true super-chunk coordinates.
     Terrain::BuildSuperChunk(
         static_cast<int64_t>(key.x) - kHalfX,
@@ -965,10 +1044,46 @@ uint32_t ChunkStreamingManager::AllocWords(uint32_t count, float requester_dista
 }
 
 void ChunkStreamingManager::FreeBlocks(Slot& s) {
-    for (const FreeRange& b : s.blocks) FreeContig(b.start, b.length);
+    for (uint8_t i = 0; i < s.nblocks; ++i) FreeContig(s.blocks[i].start, s.blocks[i].length);
     pool_used_words_ -= s.words;
-    s.blocks.clear();
+    s.nblocks = 0;
     s.words = 0;
+}
+
+std::vector<uint32_t> ChunkStreamingManager::AcquireWords() {
+    std::lock_guard<std::mutex> lk(word_pool_mu_);
+    if (word_pool_.empty()) return {};
+    std::vector<uint32_t> v = std::move(word_pool_.back());
+    word_pool_.pop_back();
+    return v;
+}
+
+void ChunkStreamingManager::ReleaseWords(std::vector<uint32_t>&& words) {
+    words.clear();
+    if (words.capacity() < 256) return;
+    std::lock_guard<std::mutex> lk(word_pool_mu_);
+    if (word_pool_.size() < 64) word_pool_.push_back(std::move(words));
+}
+
+void ChunkStreamingManager::PushUpload(ChunkBuildResult&& result) {
+    std::unique_lock<std::mutex> lk(upload_queue_mutex_);
+    upload_cv_.wait(lk, [&] {
+        return shutdown_.load(std::memory_order_relaxed) || upload_count_ < upload_slots_.size();
+    });
+    if (shutdown_.load(std::memory_order_relaxed) || upload_slots_.empty()) return;
+    upload_slots_[upload_tail_] = std::move(result);
+    upload_tail_ = (upload_tail_ + 1) % upload_slots_.size();
+    ++upload_count_;
+}
+
+void ChunkStreamingManager::DrainUploads() {
+    std::lock_guard<std::mutex> lk(upload_queue_mutex_);
+    while (upload_count_ > 0) {
+        ready_.push_back(std::move(upload_slots_[upload_head_]));
+        upload_head_ = (upload_head_ + 1) % upload_slots_.size();
+        --upload_count_;
+    }
+    upload_cv_.notify_all();
 }
 
 // ============================================================
@@ -1007,18 +1122,19 @@ void ChunkStreamingManager::IntegrateResult(ChunkBuildResult& result) {
     const uint32_t record = 1u + Terrain::BrickDataWords(result.lod);
     const uint32_t bricks_total = word_count / record;
     const uint32_t bricks_per_block = std::max(1u, MAX_POOL_BLOCK_WORDS / record);
-    std::vector<FreeRange> blocks;
+    FreeRange blocks[kMaxSlotBlocks];
+    uint32_t nblocks = 0;
     auto allocateAll = [&]() {
-        blocks.clear();
+        nblocks = 0;
         for (uint32_t b = 0; b < bricks_total; b += bricks_per_block) {
             const uint32_t n = std::min(bricks_per_block, bricks_total - b) * record;
             const uint32_t base = AllocWords(n, dist);
-            if (base == UINT32_MAX) {
-                for (const FreeRange& r : blocks) FreeContig(r.start, r.length);
-                blocks.clear();
+            if (base == UINT32_MAX || nblocks >= kMaxSlotBlocks) {
+                for (uint32_t i = 0; i < nblocks; ++i) FreeContig(blocks[i].start, blocks[i].length);
+                nblocks = 0;
                 return false;
             }
-            blocks.push_back({ base, n });
+            blocks[nblocks++] = FreeRange{ base, n };
         }
         return true;
     };
@@ -1052,11 +1168,13 @@ void ChunkStreamingManager::IntegrateResult(ChunkBuildResult& result) {
             std::memcpy(pin_staging_ + staging_used_, d.words.data(), static_cast<size_t>(word_count) * sizeof(uint32_t));
             src = pin_staging_ + staging_used_;
             staging_used_ += word_count;
+        } else {
+            ++frame_profile_.sync_pool_copies;
         }
-        for (size_t i = 0; i < blocks.size(); ++i) {
+        for (uint32_t i = 0; i < nblocks; ++i) {
             const size_t bytes = static_cast<size_t>(blocks[i].length) * sizeof(uint32_t);
-            const uint32_t* from = src + i * bricks_per_block * record;
-            if (staged) cudaMemcpyAsync(d_pool_ + blocks[i].start, from, bytes, cudaMemcpyHostToDevice, 0);
+            const uint32_t* from = src + static_cast<size_t>(i) * bricks_per_block * record;
+            if (staged) cudaMemcpyAsync(d_pool_ + blocks[i].start, from, bytes, cudaMemcpyHostToDevice, copy_stream_);
             else        cudaMemcpy(d_pool_ + blocks[i].start, from, bytes, cudaMemcpyHostToDevice);
         }
     }
@@ -1110,7 +1228,8 @@ void ChunkStreamingManager::IntegrateResult(ChunkBuildResult& result) {
     s->key = key;
     s->loaded = true;
     s->lod = result.lod;
-    s->blocks = std::move(blocks);
+    s->nblocks = static_cast<uint8_t>(nblocks);
+    for (uint32_t i = 0; i < nblocks; ++i) s->blocks[i] = blocks[i];
     s->words = word_count;
     s->data_bricks = d.data_bricks;
     s->solid_bricks = d.solid_bricks;
@@ -1133,33 +1252,104 @@ void ChunkStreamingManager::IntegrateResult(ChunkBuildResult& result) {
 // Internal: evict a super-chunk from CPU state
 // ============================================================
 void ChunkStreamingManager::EvictSlot(Cascade& c, uint32_t phys) {
-    Slot& s = c.slots[phys];
-    if (!s.loaded) return;
+    if (!c.slots[phys].loaded) return;
+    EvictSlots(c, &phys, 1);
+}
 
-    FreeBlocks(s);
+void ChunkStreamingManager::EvictSlots(Cascade& c, const uint32_t* phys, uint32_t count) {
+    if (count == 0) return;
+    uint32_t freed = 0;
+    for (uint32_t n = 0; n < count; ++n) {
+        Slot& s = c.slots[phys[n]];
+        if (!s.loaded) continue;
+        FreeBlocks(s);
+        s.loaded = false;
+        s.provisional = false;
+        s.data_bricks = 0;
+        s.solid_bricks = 0;
+        c.sc_nonempty[phys[n]] = 0u;
+        c.sc_top[phys[n]] = INT32_MIN;
+        ++freed;
+    }
+    if (freed == 0) return;
 
-    const uint32_t tile_base = phys * BRICKS_PER_SC;
     {
         std::lock_guard<std::mutex> occ_lk(occ_mutex_);
-        for (uint32_t i = 0; i < BRICKS_PER_SC; ++i) {
-            const uint32_t idx = tile_base + i;
-            c.pin_cell_index[idx] = BRICK_EMPTY;
-            c.occupancy[idx] = 0u;
-            c.pin_lr_bits[idx >> 5] &= ~(1u << (idx & 31u));
+        for (uint32_t n = 0; n < count; ++n) {
+            const uint32_t p = phys[n];
+            const uint32_t tile = p * BRICKS_PER_SC;
+            for (uint32_t i = 0; i < BRICKS_PER_SC; ++i) {
+                const uint32_t idx = tile + i;
+                c.pin_cell_index[idx] = BRICK_EMPTY;
+                c.occupancy[idx] = 0u;
+                c.pin_lr_bits[idx >> 5] &= ~(1u << (idx & 31u));
+            }
+            c.sc_loaded[p] = 0u;
         }
-        c.sc_loaded[phys] = 0u;
     }
-    c.sc_nonempty[phys] = 0u;
-    c.sc_dist_dirty = true;
 
-    s.loaded = false;
+    // One copy of the whole grid is cheaper than hundreds of tile copies.
+    // A full-grid upload is only safe when the pinned grid matches the device outside the
+    // dirty tiles.  After a bulk reset it does not: untouched tiles still hold the old world.
+    if (freed > SC_TOTAL / 4 && !c.host_grid_stale) {
+        c.gpu_full_dirty = true;
+        c.dirty_list.clear();
+        std::fill(c.sc_dirty.begin(), c.sc_dirty.end(), 0);
+    } else if (!c.gpu_full_dirty) {
+        for (uint32_t n = 0; n < count; ++n) {
+            const uint32_t p = phys[n];
+            if (!c.sc_dirty[p]) { c.sc_dirty[p] = 1; c.dirty_list.push_back(p); }
+        }
+    }
+    c.sc_dist_dirty = true;
     c.col_tops_dirty = true;
     col_tops_dirty_ = true;
-    s.data_bricks = 0;
-    s.solid_bricks = 0;
-
-    if (!c.sc_dirty[phys]) { c.sc_dirty[phys] = 1; c.dirty_list.push_back(phys); }
     InvalidateDistanceField(c);
+    frame_profile_.evicted += freed;
+}
+
+void ChunkStreamingManager::BulkResetCascade(Cascade& c) {
+    uint32_t freed = 0;
+    freed_scratch_.clear();
+    for (Slot& s : c.slots) {
+        if (!s.loaded) continue;
+        for (uint8_t i = 0; i < s.nblocks; ++i) freed_scratch_.push_back(s.blocks[i]);
+        pool_used_words_ -= s.words;
+        s.nblocks = 0;
+        s.words = 0;
+        s.loaded = false;
+        s.provisional = false;
+        s.data_bricks = 0;
+        s.solid_bricks = 0;
+        ++freed;
+    }
+    FreeContigMany(freed_scratch_);
+    {
+        std::lock_guard<std::mutex> occ_lk(occ_mutex_);
+        if (!c.occupancy.empty()) std::memset(c.occupancy.data(), 0, c.occupancy.size());
+        if (!c.sc_loaded.empty()) std::memset(c.sc_loaded.data(), 0, c.sc_loaded.size());
+    }
+    // The device grids are cleared on the copy stream.  Wiping the 16 MB pinned cell index on the
+    // CPU was most of a teleport hitch, and the following full upload copied those zeros back.
+    // Pinned tiles that are not rewritten stay stale, so uploads must not merge across them.
+    if (c.d_cell_index) cudaMemsetAsync(c.d_cell_index, 0xFF, static_cast<size_t>(LR_TOTAL) * sizeof(uint32_t), copy_stream_);
+    if (c.d_lowres_bits) cudaMemsetAsync(c.d_lowres_bits, 0, static_cast<size_t>(lr_words_) * sizeof(uint32_t), copy_stream_);
+    if (c.d_sc_lod) cudaMemsetAsync(c.d_sc_lod, 0, SC_TOTAL, copy_stream_);
+    if (c.pin_sc_lod) std::memset(c.pin_sc_lod, 0, SC_TOTAL);
+    c.host_grid_stale = true;
+    frame_profile_.upload_bytes += static_cast<uint64_t>(LR_TOTAL) * sizeof(uint32_t)
+        + static_cast<uint64_t>(lr_words_) * sizeof(uint32_t) + SC_TOTAL;
+    if (!c.sc_nonempty.empty()) std::memset(c.sc_nonempty.data(), 0, c.sc_nonempty.size());
+    std::fill(c.sc_top.begin(), c.sc_top.end(), INT32_MIN);
+    c.gpu_full_dirty = false;
+    c.dirty_list.clear();
+    std::fill(c.sc_dirty.begin(), c.sc_dirty.end(), 0);
+    c.sc_dist_dirty = true;
+    c.col_tops_dirty = true;
+    col_tops_dirty_ = true;
+    InvalidateDistanceField(c);
+    frame_profile_.evicted += freed;
+    ++frame_profile_.bulk_resets;
 }
 
 // ============================================================
@@ -1170,27 +1360,57 @@ void ChunkStreamingManager::EvictSlot(Cascade& c, uint32_t phys) {
 // ============================================================
 void ChunkStreamingManager::UploadGPUState() {
     bool any = staging_used_ > 0;   // pool copies out of the staging buffer were issued
+    if (staging_used_ > 0) frame_profile_.upload_bytes += static_cast<uint64_t>(staging_used_) * sizeof(uint32_t);
     if (col_tops_dirty_) {
         RebuildColumnTops();
         col_tops_dirty_ = false;
         any = true;
     }
     for (Cascade& c : cascades_) {
+        uint8_t* df_src = nullptr;
         {
+            const auto df0 = std::chrono::steady_clock::now();
             std::lock_guard<std::mutex> lk(df_mutex_);
-            if (c.df_result_ready) {
-                std::memcpy(c.pin_dist_field, c.df_result.data(), LR_TOTAL * sizeof(uint8_t));
+            // Rare path: the DF thread had no free pinned buffer, so the bytes are still in df_result.
+            if (c.df_result_ready && c.df_ready < 0 && c.df_write != c.df_inflight && c.df_result.size() == LR_TOTAL) {
+                std::memcpy(c.pin_df[c.df_write], c.df_result.data(), LR_TOTAL);
+                c.df_ready = c.df_write;
+                c.df_write ^= 1;
                 c.df_result_ready = false;
-                c.df_all_ones = false;
-                c.df_gpu_dirty = true;
             }
+            if (c.df_ready >= 0) {
+                df_src = c.pin_df[c.df_ready];
+                c.df_inflight = c.df_ready;
+                c.df_ready = -1;
+                c.df_all_ones = false;
+                c.df_gpu_dirty = false;
+            }
+            frame_profile_.df_publish_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - df0).count();
+        }
+        if (df_src) {
+            cudaMemcpyAsync(c.d_dist_field, df_src, LR_TOTAL * sizeof(uint8_t), cudaMemcpyHostToDevice, copy_stream_);
+            frame_profile_.upload_bytes += LR_TOTAL;
+            any = true;
         }
 
-        if (!c.dirty_list.empty()) {
+        if (c.gpu_full_dirty) {
+            cudaMemcpyAsync(c.d_cell_index, c.pin_cell_index, static_cast<size_t>(LR_TOTAL) * sizeof(uint32_t),
+                            cudaMemcpyHostToDevice, copy_stream_);
+            cudaMemcpyAsync(c.d_lowres_bits, c.pin_lr_bits, static_cast<size_t>(lr_words_) * sizeof(uint32_t),
+                            cudaMemcpyHostToDevice, copy_stream_);
+            cudaMemcpyAsync(c.d_sc_lod, c.pin_sc_lod, SC_TOTAL, cudaMemcpyHostToDevice, copy_stream_);
+            frame_profile_.upload_bytes += static_cast<uint64_t>(LR_TOTAL) * sizeof(uint32_t)
+                + static_cast<uint64_t>(lr_words_) * sizeof(uint32_t) + SC_TOTAL;
+            std::fill(c.sc_dirty.begin(), c.sc_dirty.end(), 0);
+            c.dirty_list.clear();
+            c.gpu_full_dirty = false;
+            any = true;
+        } else if (!c.dirty_list.empty()) {
             std::sort(c.dirty_list.begin(), c.dirty_list.end());
             // Each copy call costs about as much as copying a few dozen idle tiles, so runs of dirty
             // tiles separated by small gaps go out as one copy (the gap tiles are already in sync).
-            constexpr uint32_t kMergeGap = 48;
+            const uint32_t kMergeGap = c.host_grid_stale ? 0u : 48u;
             size_t i = 0;
             while (i < c.dirty_list.size()) {
                 size_t j = i;
@@ -1200,32 +1420,31 @@ void ChunkStreamingManager::UploadGPUState() {
                 cudaMemcpyAsync(c.d_cell_index + static_cast<size_t>(first) * BRICKS_PER_SC,
                                 c.pin_cell_index + static_cast<size_t>(first) * BRICKS_PER_SC,
                                 static_cast<size_t>(count) * BRICKS_PER_SC * sizeof(uint32_t),
-                                cudaMemcpyHostToDevice, 0);
+                                cudaMemcpyHostToDevice, copy_stream_);
                 cudaMemcpyAsync(c.d_lowres_bits + static_cast<size_t>(first) * (BRICKS_PER_SC / 32),
                                 c.pin_lr_bits + static_cast<size_t>(first) * (BRICKS_PER_SC / 32),
                                 static_cast<size_t>(count) * (BRICKS_PER_SC / 32) * sizeof(uint32_t),
-                                cudaMemcpyHostToDevice, 0);
+                                cudaMemcpyHostToDevice, copy_stream_);
+                frame_profile_.upload_bytes += static_cast<uint64_t>(count) * BRICKS_PER_SC * sizeof(uint32_t)
+                    + static_cast<uint64_t>(count) * (BRICKS_PER_SC / 32) * sizeof(uint32_t);
                 i = j + 1;
             }
-            cudaMemcpyAsync(c.d_sc_lod, c.pin_sc_lod, SC_TOTAL, cudaMemcpyHostToDevice, 0);
+            cudaMemcpyAsync(c.d_sc_lod, c.pin_sc_lod, SC_TOTAL, cudaMemcpyHostToDevice, copy_stream_);
+            frame_profile_.upload_bytes += SC_TOTAL;
             for (uint32_t phys : c.dirty_list) c.sc_dirty[phys] = 0;
             c.dirty_list.clear();
             any = true;
         }
         if (c.sc_dist_dirty) {
             BuildSuperChunkDistance(c, c.pin_sc_dist);
-            cudaMemcpyAsync(c.d_sc_dist, c.pin_sc_dist, SC_TOTAL, cudaMemcpyHostToDevice, 0);
+            cudaMemcpyAsync(c.d_sc_dist, c.pin_sc_dist, SC_TOTAL, cudaMemcpyHostToDevice, copy_stream_);
             c.sc_dist_dirty = false;
-            any = true;
-        }
-        if (c.df_gpu_dirty) {
-            cudaMemcpyAsync(c.d_dist_field, c.pin_dist_field, LR_TOTAL * sizeof(uint8_t), cudaMemcpyHostToDevice, 0);
-            c.df_gpu_dirty = false;
+            frame_profile_.upload_bytes += SC_TOTAL;
             any = true;
         }
     }
     if (any) {
-        cudaEventRecord(pinned_copies_done_, 0);
+        cudaEventRecord(pinned_copies_done_, copy_stream_);
         pinned_copy_pending_ = true;
     }
 }
@@ -1240,6 +1459,9 @@ void ChunkStreamingManager::DFThread() {
     std::vector<uint8_t> occ_snap;
     std::vector<uint8_t> loaded_snap;
     std::vector<uint8_t> new_df;
+    occ_snap.reserve(LR_TOTAL);
+    loaded_snap.reserve(SC_TOTAL);
+    new_df.reserve(LR_TOTAL);
     size_t next = 0;
 
     while (true) {
@@ -1269,19 +1491,36 @@ void ChunkStreamingManager::DFThread() {
 
         {
             std::lock_guard<std::mutex> occ_lk(occ_mutex_);
-            occ_snap    = target->occupancy;
-            loaded_snap = target->sc_loaded;
+            occ_snap.assign(target->occupancy.begin(), target->occupancy.end());
+            loaded_snap.assign(target->sc_loaded.begin(), target->sc_loaded.end());
         }
 
         BuildDF(occ_snap, loaded_snap, new_df);
 
         // Publish only if nothing unsafe happened meanwhile; otherwise the tracer
-        // could skip through cells that this snapshot saw as empty.
+        // could skip through cells that this snapshot saw as empty.  The byte copy into the
+        // pinned buffer runs here, off the render thread.  The render thread only queues the DMA.
+        int buf = -1;
+        {
+            std::lock_guard<std::mutex> lk(df_mutex_);
+            if (df_shutdown_.load(std::memory_order_relaxed)) break;
+            if (target->df_epoch != epoch) continue;
+            buf = target->df_write;
+            if (buf == target->df_inflight || target->pin_df[buf] == nullptr) {
+                target->df_result.swap(new_df);
+                target->df_result_ready = true;
+                buf = -1;
+            }
+        }
+        if (buf < 0) continue;
+        std::memcpy(target->pin_df[buf], new_df.data(), LR_TOTAL);
         std::lock_guard<std::mutex> lk(df_mutex_);
         if (df_shutdown_.load(std::memory_order_relaxed)) break;
-        if (target->df_epoch != epoch) continue;
-        target->df_result.swap(new_df);
-        target->df_result_ready = true;
+        if (target->df_epoch == epoch && target->df_inflight != buf) {
+            target->df_ready = buf;
+            target->df_write = buf ^ 1;
+            target->df_result_ready = false;
+        }
     }
 }
 
@@ -1318,7 +1557,17 @@ void ChunkStreamingManager::BuildDF(
         return t;
     }();
 
-    std::vector<uint8_t> seed(LR_TOTAL, 0u);   // linear layout
+    // One DF thread.  These stay allocated so a rebuild does not take the heap lock.
+    static std::vector<uint8_t> seed;
+    static std::vector<uint8_t> dist;
+    static std::vector<uint32_t> queue;
+    if (seed.size() != LR_TOTAL) seed.assign(LR_TOTAL, 0u);
+    else std::fill(seed.begin(), seed.end(), 0u);
+    if (dist.size() != LR_TOTAL) dist.assign(LR_TOTAL, static_cast<uint8_t>(DF_MAX_SKIP));
+    else std::fill(dist.begin(), dist.end(), static_cast<uint8_t>(DF_MAX_SKIP));
+    queue.clear();
+    if (queue.capacity() < LR_TOTAL / 16) queue.reserve(LR_TOTAL / 16);
+
     for (uint32_t t = 0; t < SC_TOTAL; ++t) {
         const int sx = static_cast<int>(t % WORLD_SC_X) * static_cast<int>(SC_BRICK_DIM);
         const int sy = static_cast<int>((t / WORLD_SC_X) % WORLD_SC_Y) * static_cast<int>(SC_BRICK_DIM);
@@ -1329,10 +1578,6 @@ void ChunkStreamingManager::BuildDF(
             seed[lin(sx + l.x, sy + l.y, sz + l.z)] = (!is_loaded || occ[t * BRICKS_PER_SC + m]) ? 1u : 0u;
         }
     }
-
-    std::vector<uint8_t> dist(LR_TOTAL, static_cast<uint8_t>(DF_MAX_SKIP));
-    std::vector<uint32_t> queue;
-    queue.reserve(LR_TOTAL / 16);
 
     auto wrap = [](int v, int n) { return v < 0 ? v + n : (v >= n ? v - n : v); };
     for (int z = 0; z < LZ; ++z) {
@@ -1399,6 +1644,36 @@ uint32_t ChunkStreamingManager::AllocContig(uint32_t count) {
         }
     }
     return UINT32_MAX; // pool exhausted
+}
+
+void ChunkStreamingManager::FreeContigMany(std::vector<FreeRange>& extra) {
+    if (extra.empty()) return;
+    std::sort(extra.begin(), extra.end(), [](const FreeRange& a, const FreeRange& b) { return a.start < b.start; });
+    size_t w = 0;
+    for (size_t i = 0; i < extra.size(); ++i) {
+        if (w > 0 && extra[w - 1].start + extra[w - 1].length == extra[i].start)
+            extra[w - 1].length += extra[i].length;
+        else
+            extra[w++] = extra[i];
+    }
+    extra.resize(w);
+
+    std::vector<FreeRange> merged;
+    merged.reserve(free_ranges_.size() + extra.size());
+    auto push = [&](FreeRange r) {
+        if (!merged.empty() && merged.back().start + merged.back().length == r.start)
+            merged.back().length += r.length;
+        else
+            merged.push_back(r);
+    };
+    size_t i = 0, j = 0;
+    while (i < free_ranges_.size() && j < extra.size()) {
+        if (free_ranges_[i].start <= extra[j].start) push(free_ranges_[i++]);
+        else push(extra[j++]);
+    }
+    while (i < free_ranges_.size()) push(free_ranges_[i++]);
+    while (j < extra.size()) push(extra[j++]);
+    free_ranges_.swap(merged);
 }
 
 void ChunkStreamingManager::FreeContig(uint32_t base, uint32_t count) {

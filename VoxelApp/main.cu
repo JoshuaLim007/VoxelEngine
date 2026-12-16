@@ -14,6 +14,8 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <numeric>
+#include <random>
 #include <sstream>
 #include <string>
 #include "Logger.h"
@@ -43,6 +45,12 @@ constexpr double kStartClearanceMetres = 12.0;
 //   --lod-threshold px     max on-screen voxel size used to pick the LOD (default 1.5)
 //   --lod-hysteresis l     LOD slack before a chunk is rebuilt (default 0.25)
 //   --cascades n           number of nested LOD cascades (1..10, default 10; reach 4096 * 2^(n-1) units = 210 km at 10)
+//   --monte-carlo N        teleport to N random poses and record a per-frame profile, then exit
+//   --mc-seed S            RNG seed for --monte-carlo (default 1)
+//   --mc-radius metres     disc radius of the random positions (default 30000)
+//   --mc-dwell N           frames to stay at each pose (default 48)
+//   --mc-stutter-ms X      a frame slower than this is a stutter (default 16.7)
+//   --profile file.csv     write the per-frame monte-carlo table once, at the end
 struct Options
 {
     std::string capturePath;
@@ -64,6 +72,12 @@ struct Options
     float lodThreshold = 1.5f;
     float lodHysteresis = 0.25f;
     uint32_t cascades = GPUDDA::MAX_CASCADES;
+    int monteCarlo = 0;
+    uint32_t mcSeed = 1;
+    double mcRadiusMetres = 30000.0;
+    int mcDwell = 48;
+    double mcStutterMs = 16.7;
+    std::string profilePath;
 };
 
 static Options ParseOptions(int argc, char **argv)
@@ -102,8 +116,143 @@ static Options ParseOptions(int argc, char **argv)
         else if (a == "--lod-threshold" && next(1)) o.lodThreshold = static_cast<float>(std::atof(argv[++i]));
         else if (a == "--lod-hysteresis" && next(1)) o.lodHysteresis = static_cast<float>(std::atof(argv[++i]));
         else if (a == "--cascades" && next(1)) o.cascades = static_cast<uint32_t>(std::max(1, std::atoi(argv[++i])));
+        else if (a == "--monte-carlo" && next(1)) o.monteCarlo = std::max(0, std::atoi(argv[++i]));
+        else if (a == "--mc-seed" && next(1)) o.mcSeed = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        else if (a == "--mc-radius" && next(1)) o.mcRadiusMetres = std::max(0.0, std::atof(argv[++i]));
+        else if (a == "--mc-dwell" && next(1)) o.mcDwell = std::max(1, std::atoi(argv[++i]));
+        else if (a == "--mc-stutter-ms" && next(1)) o.mcStutterMs = std::max(0.0, std::atof(argv[++i]));
+        else if (a == "--profile" && next(1)) o.profilePath = argv[++i];
     }
     return o;
+}
+
+struct McPose { double x, y, z; float pitch, yaw; };
+
+struct McRow {
+    int sample = 0, frame = 0;
+    double x = 0, y = 0, z = 0;
+    float yaw = 0, pitch = 0;
+    double wall_ms = -1;
+    double update_ms = 0, flush_ms = 0, submit_ms = 0, present_ms = 0, kernel_ms = -1;
+    GPUDDA::StreamFrameProfile stream{};
+    uint32_t loaded = 0, inflight = 0, queued = 0;
+    bool df = false;
+    float bias = 0;
+};
+
+static McPose MakeMonteCarloPose(std::mt19937& rng, double radiusWorld)
+{
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    const double ang = u(rng) * 6.28318530717958647692;
+    const double rad = std::sqrt(u(rng)) * radiusWorld;
+    McPose p;
+    p.x = rad * std::cos(ang);
+    p.z = rad * std::sin(ang);
+    const double ground = GPUDDA::Terrain::SurfaceHeight(p.x, p.z);
+    const double clearance = kStartClearanceMetres * GPUDDA::Terrain::WORLD_SCALE;
+    // Most poses sit just above the ground (fine cascades, the expensive case).  A quarter
+    // are high enough to look across several cascade boundaries.
+    p.y = u(rng) < 0.25
+        ? ground + (200.0 + u(rng) * 1800.0) * GPUDDA::Terrain::WORLD_SCALE
+        : ground + clearance * (1.0 + u(rng));
+    p.yaw = static_cast<float>(u(rng) * 6.28318530717958647692);
+    p.pitch = static_cast<float>((u(rng) * 2.0 - 1.0) * 0.7);
+    return p;
+}
+
+static std::string FrameStats(std::vector<double> t);
+
+static double RowCost(const McRow& r)
+{
+    if (r.wall_ms >= 0.0) return r.wall_ms;
+    const double kernel = r.kernel_ms > 0.0 ? r.kernel_ms : 0.0;
+    return r.update_ms + r.flush_ms + r.submit_ms + r.present_ms + kernel;
+}
+
+static const char* DominantStage(const McRow& r)
+{
+    const double kernel = r.kernel_ms > 0.0 ? r.kernel_ms : 0.0;
+    const char* name = "update";
+    double best = r.update_ms;
+    auto consider = [&](const char* n, double ms) { if (ms > best) { best = ms; name = n; } };
+    consider("flush", r.flush_ms);
+    consider("submit", r.submit_ms);
+    consider("present", r.present_ms);
+    consider("kernel", kernel);
+    consider("evict", r.stream.evict_ms);
+    consider("scan", r.stream.scan_ms);
+    consider("integrate", r.stream.integrate_ms);
+    consider("upload", r.stream.upload_ms);
+    return name;
+}
+
+static void ReportMonteCarlo(const std::vector<McRow>& rows, const std::string& path, double stutterMs)
+{
+    if (!path.empty())
+    {
+        std::ofstream out(path);
+        out << "sample,frame,x,y,z,yaw,pitch,wall_ms,update_ms,flush_ms,submit_ms,present_ms,kernel_ms,"
+               "wait_ms,evict_ms,scan_ms,queue_ms,integrate_ms,upload_ms,df_publish_ms,"
+               "evicted,bulk_resets,cascades_scanned,integrated,integrated_words,deferred,sync_copies,upload_bytes,"
+               "loaded,inflight,queued,df_valid,lod_bias\n";
+        out.setf(std::ios::fixed);
+        out.precision(3);
+        for (const McRow& r : rows)
+        {
+            out << r.sample << ',' << r.frame << ',' << r.x << ',' << r.y << ',' << r.z << ','
+                << r.yaw << ',' << r.pitch << ',' << RowCost(r) << ','
+                << r.update_ms << ',' << r.flush_ms << ',' << r.submit_ms << ',' << r.present_ms << ','
+                << (r.kernel_ms < 0 ? 0.0 : r.kernel_ms) << ','
+                << r.stream.wait_ms << ',' << r.stream.evict_ms << ',' << r.stream.scan_ms << ','
+                << r.stream.queue_ms << ',' << r.stream.integrate_ms << ',' << r.stream.upload_ms << ','
+                << r.stream.df_publish_ms << ','
+                << r.stream.evicted << ',' << r.stream.bulk_resets << ',' << r.stream.cascades_scanned << ','
+                << r.stream.integrated << ',' << r.stream.integrated_words << ',' << r.stream.deferred << ','
+                << r.stream.sync_pool_copies << ',' << r.stream.upload_bytes << ','
+                << r.loaded << ',' << r.inflight << ',' << r.queued << ',' << (r.df ? 1 : 0) << ','
+                << r.bias << '\n';
+        }
+        std::cout << "[MonteCarlo] wrote " << rows.size() << " frames to " << path << "\n";
+    }
+
+    std::vector<double> walls;
+    walls.reserve(rows.size());
+    size_t stutters = 0, severe = 0, syncs = 0;
+    for (const McRow& r : rows)
+    {
+        const double c = RowCost(r);
+        walls.push_back(c / 1000.0);
+        if (c > stutterMs) ++stutters;
+        if (c > 50.0) ++severe;
+        syncs += r.stream.sync_pool_copies;
+    }
+    std::cout << "[MonteCarlo] frames " << FrameStats(walls)
+              << " | stutters(>" << stutterMs << "ms)=" << stutters
+              << " severe(>50ms)=" << severe
+              << " sync_pool_copies=" << syncs << "\n";
+
+    std::vector<size_t> order(rows.size());
+    std::iota(order.begin(), order.end(), 0);
+    const size_t shown = std::min<size_t>(8, order.size());
+    std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(shown), order.end(),
+                      [&](size_t a, size_t b) { return RowCost(rows[a]) > RowCost(rows[b]); });
+    std::cout << "[MonteCarlo] slowest frames (stage is the largest slice):\n";
+    for (size_t i = 0; i < shown; ++i)
+    {
+        const McRow& r = rows[order[i]];
+        std::cout << "  sample " << r.sample << " frame " << r.frame
+                  << " " << RowCost(r) << " ms stage=" << DominantStage(r)
+                  << " update=" << r.update_ms << " (wait " << r.stream.wait_ms
+                  << " evict " << r.stream.evict_ms << " scan " << r.stream.scan_ms
+                  << " queue " << r.stream.queue_ms << ")"
+                  << " flush=" << r.flush_ms << " (integrate " << r.stream.integrate_ms
+                  << " upload " << r.stream.upload_ms << " df " << r.stream.df_publish_ms << ")"
+                  << " submit=" << r.submit_ms << " present=" << r.present_ms
+                  << " kernel=" << (r.kernel_ms < 0 ? 0.0 : r.kernel_ms)
+                  << " evicted=" << r.stream.evicted << " bulk=" << r.stream.bulk_resets
+                  << " integrated=" << r.stream.integrated
+                  << " pos=" << r.x << "," << r.y << "," << r.z << "\n";
+    }
 }
 
 // "n=.. p50=.. p99=.. max=.. ms, k over 6.94 ms (144 fps)" for frame times in seconds.
@@ -121,9 +270,15 @@ static std::string FrameStats(std::vector<double> t)
 
 int main(int argc, char **argv)
 {
+    if (!GPUDDA::TestOccupancyNormal())
+    {
+        std::cerr << "Occupancy normal self-test failed\n";
+        return 1;
+    }
     const auto appStart = std::chrono::steady_clock::now();
     const Options opts = ParseOptions(argc, argv);
-    const bool captureMode = !opts.capturePath.empty();
+    const bool monteCarlo = opts.monteCarlo > 0;
+    const bool captureMode = !opts.capturePath.empty() && !monteCarlo;
 
     constexpr int factor = GPUDDA::STREAM_BRICK_DIM;
     Renderer renderer("SDL Window");
@@ -132,7 +287,7 @@ int main(int argc, char **argv)
         return 1;
     }
     Logger::getInstance().SetInterval(0.25f);
-    if (captureMode) Logger::getInstance().setEnabled(false);
+    if (captureMode || monteCarlo) Logger::getInstance().setEnabled(false);
 
     // Streaming manager owns all GPU voxel memory
     GPUDDA::ChunkStreamingManager streamingMgr;
@@ -197,6 +352,11 @@ int main(int argc, char **argv)
     // Kernel timing: the events of frame N are read in frame N + 1, when they have completed.
     cudaEvent_t evStart[2], evStop[2];
     for (int i = 0; i < 2; ++i) { cudaEventCreate(&evStart[i]); cudaEventCreate(&evStop[i]); }
+    // Non-default stream: the legacy default stream would make chunk uploads wait for the
+    // previous kernel, and the next frame's buffer reuse would wait for both.
+    cudaStream_t renderStream = nullptr;
+    if (cudaStreamCreateWithFlags(&renderStream, cudaStreamNonBlocking) != cudaSuccess)
+        renderStream = nullptr;
     int evFrame = 0;
 
     // The window's OpenGL texture, written by CUDA every frame.
@@ -227,6 +387,14 @@ int main(int argc, char **argv)
     // With --fly-after-settle the flight starts once the world around the start position has loaded.
     int flyFrame = 0;
     bool flyBegun = !opts.flyAfterSettle;
+
+    std::mt19937 mcRng(opts.mcSeed);
+    std::vector<McRow> mcRows;
+    if (monteCarlo) mcRows.reserve(static_cast<size_t>(opts.monteCarlo) * static_cast<size_t>(opts.mcDwell) + 4);
+    int mcSample = 0;
+    int mcFrame = 0;
+    cudaArray_t presentArray = nullptr;
+    cudaSurfaceObject_t presentSurface = 0;
 
     renderer.AddRenderEventCallback([&](const CallbackData &data) {
         SDL_Event e;
@@ -269,6 +437,8 @@ int main(int argc, char **argv)
             }
         }
         keyboard.update();
+        if (monteCarlo && !mcRows.empty())
+            mcRows.back().wall_ms = data.deltaTime * 1000.0;
 
         if (keyboard.down(SDL_SCANCODE_F3))
         {
@@ -296,7 +466,16 @@ int main(int argc, char **argv)
             cam_speed *= 128;
         }
 
-        if (!captureMode)
+        if (monteCarlo && mcFrame == 0)
+        {
+            const double radius = opts.mcRadiusMetres * GPUDDA::Terrain::WORLD_SCALE;
+            const McPose pose = MakeMonteCarloPose(mcRng, radius);
+            cam_pos = {pose.x, pose.y, pose.z};
+            cam_eular.x = pose.pitch;
+            cam_eular.y = pose.yaw;
+        }
+
+        if (!captureMode && !monteCarlo)
         {
             if (keyboard.held(SDL_SCANCODE_W))
             {
@@ -352,23 +531,29 @@ int main(int argc, char **argv)
         const auto t2 = tick();
         const GPUDDA::CascadeTable table = streamingMgr.BuildCascadeTable(cam_pos.x, cam_pos.y, cam_pos.z);
         const int ev = evFrame & 1;
-        cudaEventRecord(evStart[ev], 0);
-        GPUDDA::Graphics::RenderScreenCascades(table, width, height, d_pixels, make_double3(cam_pos.x, cam_pos.y, cam_pos.z), cam_forward, cam_up, cam_right);
-        cudaEventRecord(evStop[ev], 0);
-        const void *d_final = postProcessor.Run(d_pixels, width, height);
+        streamingMgr.JoinCopiesTo(renderStream);
+        cudaEventRecord(evStart[ev], renderStream);
+        GPUDDA::Graphics::RenderScreenCascades(table, width, height, d_pixels, make_double3(cam_pos.x, cam_pos.y, cam_pos.z), cam_forward, cam_up, cam_right, renderStream);
+        cudaEventRecord(evStop[ev], renderStream);
+        const void *d_final = postProcessor.Run(d_pixels, width, height, renderStream);
+        const auto tSubmit = tick();
         // Present: write the final image into the window's OpenGL texture (stays on the GPU).
+        // The surface object is created once; creating and destroying it every frame is a driver hitch.
         {
-            cudaGraphicsMapResources(1, &presentResource, 0);
+            cudaGraphicsMapResources(1, &presentResource, renderStream);
             cudaArray_t array = nullptr;
             cudaGraphicsSubResourceGetMappedArray(&array, presentResource, 0, 0);
-            cudaResourceDesc desc{};
-            desc.resType = cudaResourceTypeArray;
-            desc.res.array.array = array;
-            cudaSurfaceObject_t surface = 0;
-            cudaCreateSurfaceObject(&surface, &desc);
-            GPUDDA::Graphics::PresentToSurface(d_final, surface, width, height);
-            cudaDestroySurfaceObject(surface);
-            cudaGraphicsUnmapResources(1, &presentResource, 0);
+            if (array != presentArray)
+            {
+                if (presentSurface) cudaDestroySurfaceObject(presentSurface);
+                cudaResourceDesc desc{};
+                desc.resType = cudaResourceTypeArray;
+                desc.res.array.array = array;
+                cudaCreateSurfaceObject(&presentSurface, &desc);
+                presentArray = array;
+            }
+            GPUDDA::Graphics::PresentToSurface(d_final, presentSurface, width, height, renderStream);
+            cudaGraphicsUnmapResources(1, &presentResource, renderStream);
         }
         const auto t3 = tick();
         if (evFrame > 0)
@@ -376,6 +561,7 @@ int main(int argc, char **argv)
             float kernelMs = 0.0f;
             if (cudaEventElapsedTime(&kernelMs, evStart[ev ^ 1], evStop[ev ^ 1]) != cudaSuccess) kernelMs = 0.0f;
             lastKernelMs = kernelMs;
+            if (monteCarlo && !mcRows.empty()) mcRows.back().kernel_ms = kernelMs;
             maxKernelMs = std::max(maxKernelMs, static_cast<double>(kernelMs));
             if (settledFrames > 0) settledKernelMs += kernelMs; else settledKernelMs = 0.0;
         }
@@ -390,7 +576,40 @@ int main(int argc, char **argv)
         // The stats walk every slot; refresh them only a few times a second outside capture mode.
         static GPUDDA::StreamingStats st;
         static uint32_t statsFrame = 0;
-        if (captureMode || (statsFrame++ & 7u) == 0u) st = streamingMgr.GetStats();
+        if (captureMode || monteCarlo || (statsFrame++ & 7u) == 0u) st = streamingMgr.GetStats();
+
+        if (monteCarlo)
+        {
+            McRow row;
+            row.sample = mcSample;
+            row.frame = mcFrame;
+            row.x = cam_pos.x;
+            row.y = cam_pos.y;
+            row.z = cam_pos.z;
+            row.yaw = cam_eular.y;
+            row.pitch = cam_eular.x;
+            row.update_ms = ms(t0, t1);
+            row.flush_ms = ms(t1, t2);
+            row.submit_ms = ms(t2, tSubmit);
+            row.present_ms = ms(tSubmit, t3);
+            row.stream = streamingMgr.LastFrameProfile();
+            row.loaded = st.loaded;
+            row.inflight = st.in_flight;
+            row.queued = st.queued;
+            row.df = st.distance_field_valid;
+            row.bias = st.lod_bias;
+            mcRows.push_back(row);
+            if (++mcFrame >= opts.mcDwell)
+            {
+                mcFrame = 0;
+                if (++mcSample >= opts.monteCarlo)
+                {
+                    ReportMonteCarlo(mcRows, opts.profilePath, opts.mcStutterMs);
+                    data.renderer->Close();
+                }
+            }
+        }
+
         Logger::getInstance().write("Streaming", "Loaded: ", st.loaded, "/", st.total_chunks, " (chunk LOD ",
             st.loaded_per_lod[0], "/", st.loaded_per_lod[1], "/", st.loaded_per_lod[2], "/", st.loaded_per_lod[3],
             "/", st.loaded_per_lod[4], "), In-flight: ", st.in_flight, ", Queued: ", st.queued);
@@ -421,14 +640,12 @@ int main(int argc, char **argv)
                 phase->flush += ms(t1, t2);
                 phase->kernel += lastKernelMs;
             }
-            { static std::ofstream fk(opts.capturePath + ".k.txt"); fk << captureFrames << " " << lastKernelMs << " " << st.loaded << " " << ms(t0, t1) << " " << ms(t1, t2) << "\n"; } // TMPFRAMES
             if (opts.stats)
             {
                 unsigned long long tr[GPUDDA::STAT_COUNT];
                 GPUDDA::Graphics::ReadTraceStats(tr);
                 GPUDDA::Graphics::ResetTraceStats();
                 if (phase) for (int s = 0; s < GPUDDA::STAT_COUNT; ++s) phase->trace[s] += tr[s];
-                { static std::ofstream fd(opts.capturePath + ".frames.txt"); const double r = (double)std::max(tr[GPUDDA::STAT_PRIMARY_RAYS], 1ull); fd << captureFrames << " k=" << lastKernelMs << " steps=" << tr[GPUDDA::STAT_PRIMARY_STEPS] / r << " outer=" << tr[GPUDDA::STAT_OUTER_STEPS] / r << " fb=" << tr[GPUDDA::STAT_FALLBACK_STEPS] / r << " miss=" << tr[GPUDDA::STAT_CACHE_MISSES] / r << " shsteps=" << tr[GPUDDA::STAT_SHADOW_STEPS] / r << " df=" << st.distance_field_valid << " loaded=" << st.loaded << "\n"; } // TMPFRAMES
             }
             if (captureFrames > 5) { maxFrameTime = std::max(maxFrameTime, data.deltaTime); if (data.deltaTime > 0.05) ++slowFrames; }
             // Wait for the streamer to go idle (and the distance field to catch up), then save.
@@ -495,6 +712,8 @@ int main(int argc, char **argv)
 		Logger::getInstance().write("FPS", frameTime > 0.0 ? std::to_string(1.0 / frameTime) : std::string("0"));
         Logger::getInstance().update();
     }
+    if (presentSurface) cudaDestroySurfaceObject(presentSurface);
+    if (renderStream) cudaStreamDestroy(renderStream);
     cudaGraphicsUnregisterResource(presentResource);
     cudaFree(d_pixels);
 }

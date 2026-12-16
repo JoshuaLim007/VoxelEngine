@@ -620,29 +620,40 @@ __global__ void screenDispatchCascades(float3 camera_fwd, float3 camera_up, floa
 			// face-normal fallback depends on the pixel's hit face: neither is cached.
 			const int normalState = VoxelNormal(g_cascades, hitCascade, hitLod, gridCentre, voxelNormal);
 			const int normalKind = normalState & 3;
+			// Bits 8..11: voxel-size doublings to the coarser neighbour.  A real cliff is taller
+			// than one of those voxels; a LOD step is not, and takes the slope of the surface above it.
+			const int seamSpan = 1 << ((normalState >> 8) & 15);
 			float3 shadeCentre = voxelCenter;
 			bool cacheable = normalKind == 1;
 			const float vsU = (float)(1 << hitLod);
-			// A visible voxel with solid ground right above it is a side face.  Next to a chunk border
-			// with a LOD or data seam (or with no usable gradient at all) it is not a real cliff but the
-			// small wall where two chunks of different detail meet, or a cut into the ground where a
-			// chunk without data falls back to a coarser cascade: shaded as a cliff it shows up as lines
-			// along the chunk grid.  It is shaded like the surface right above it instead.
 			const bool seamWall = (normalKind == 0 || (normalState & 4)) &&
 				VoxelSolidAt(g_cascades, hitCascade, make_float3(gridCentre.x, gridCentre.y + vsU, gridCentre.z));
 			if (seamWall)
 			{
-				for (int i = 2; i <= 16; ++i)
+				const int limit = min(16, 1 + seamSpan);
+				bool found = false;
+				int topKind = 0;
+				for (int i = 2; i <= limit; ++i)
 				{
 					const float3 above = make_float3(gridCentre.x, gridCentre.y + (float)i * vsU, gridCentre.z);
 					if (VoxelSolidAt(g_cascades, hitCascade, above)) continue;
 					const float3 top = make_float3(gridCentre.x, above.y - vsU, gridCentre.z);
-					if ((VoxelNormal(g_cascades, hitCascade, hitLod, top, voxelNormal) & 3) != 0)
+					float3 topNormal;
+					topKind = VoxelNormal(g_cascades, hitCascade, hitLod, top, topNormal) & 3;
+					if (topKind != 0)
+					{
+						voxelNormal = topNormal;
 						shadeCentre = voxelCenter + make_float3(0.0f, (float)(i - 1) * voxelSize, 0.0f);
+						found = true;
+					}
 					break;
 				}
-				if (shadeCentre.y == voxelCenter.y) voxelNormal = make_float3(0.0f, 1.0f, 0.0f);
-				cacheable = false;
+				if (found) cacheable = topKind == 1;
+				else if (normalKind == 0)
+				{
+					voxelNormal = faceNormal;
+					cacheable = false;
+				}
 			}
 			else if (normalKind == 0)
 			{
@@ -681,9 +692,41 @@ __global__ void screenDispatchCascades(float3 camera_fwd, float3 camera_up, floa
 	}
 }
 
+// Per-frame device constants.  cudaMemcpyToSymbol is synchronous and waits for the previous
+// kernel; the async copy reads these pinned snapshots, so the CPU can queue the frame without
+// stalling, and the snapshot is not overwritten until that copy's event has completed.
+struct PinnedFrameSnap {
+	CascadeTable table;
+	RenderParams frame;
+};
+static PinnedFrameSnap* g_frameSnap = nullptr;
+static cudaEvent_t g_frameSnapEvent[3] = {};
+static int g_frameSnapSlot = 0;
+static int g_frameSnapUsed = 0;
+
+static void PublishFrameConstants(const CascadeTable& table, cudaStream_t stream)
+{
+	if (!g_frameSnap)
+	{
+		CUDA_SAFE_CALL(cudaMallocHost(reinterpret_cast<void**>(&g_frameSnap), sizeof(PinnedFrameSnap) * 3));
+		for (int i = 0; i < 3; ++i)
+			CUDA_SAFE_CALL(cudaEventCreateWithFlags(&g_frameSnapEvent[i], cudaEventDisableTiming));
+	}
+	const int slot = g_frameSnapSlot;
+	if ((g_frameSnapUsed & (1 << slot)) != 0)
+		CUDA_SAFE_CALL(cudaEventSynchronize(g_frameSnapEvent[slot]));
+	g_frameSnap[slot].table = table;
+	g_frameSnap[slot].frame = hFrameInfo;
+	CUDA_SAFE_CALL(cudaMemcpyToSymbolAsync(g_cascades, &g_frameSnap[slot].table, sizeof(CascadeTable), 0, cudaMemcpyHostToDevice, stream));
+	CUDA_SAFE_CALL(cudaMemcpyToSymbolAsync(dFrameInfo, &g_frameSnap[slot].frame, sizeof(RenderParams), 0, cudaMemcpyHostToDevice, stream));
+	CUDA_SAFE_CALL(cudaEventRecord(g_frameSnapEvent[slot], stream));
+	g_frameSnapUsed |= 1 << slot;
+	g_frameSnapSlot = (slot + 1) % 3;
+}
+
 void Graphics::RenderScreenCascades(const CascadeTable& table, uint32_t screen_width, uint32_t screen_height,
 	void* d_screen_texture, double3 camera_world,
-	float3 camera_fwd, float3 camera_up, float3 camera_right)
+	float3 camera_fwd, float3 camera_up, float3 camera_right, cudaStream_t stream)
 {
 	hFrameInfo.Resolution = make_uint2(screen_width, screen_height);
 	if (!hShadeCache)
@@ -692,8 +735,7 @@ void Graphics::RenderScreenCascades(const CascadeTable& table, uint32_t screen_w
 		CUDA_SAFE_CALL(cudaMemset(hShadeCache, 0, sizeof(uint64_t) << kShadeCacheLog2));
 		GetGlobalRegistry().set("g_shadeCache", hShadeCache);
 	}
-	GetGlobalRegistry().set("g_cascades", table);
-	GetGlobalRegistry().set("dFrameInfo", hFrameInfo);
+	PublishFrameConstants(table, stream);
 
 	uint32_t dispatch_h = screen_height;
 	if (ENABLE_CHECKERBOARD_RENDER) dispatch_h = (screen_height + 1u) >> 1;
@@ -703,7 +745,7 @@ void Graphics::RenderScreenCascades(const CascadeTable& table, uint32_t screen_w
 	               (dispatch_h   + blockSize.y - 1) / blockSize.y, 1);
 	hFrameInfo.FrameNumber++;
 
-	screenDispatchCascades<<<numBlocks, blockSize>>>(
+	screenDispatchCascades<<<numBlocks, blockSize, 0, stream>>>(
 		camera_fwd, camera_up, camera_right, d_screen_texture, camera_world);
 }
 

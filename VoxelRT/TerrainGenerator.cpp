@@ -592,9 +592,14 @@ void BuildSuperChunk(int64_t sx, int64_t sy, int64_t sz, int cascade, int lod, S
     const int cells = static_cast<int>(bd) / P.stride;
     const double spacing = P.stride * P.voxel;
 
-    // Per-axis lattice cell + fraction of every voxel centre.
-    std::vector<int>   latCell(bd);
-    std::vector<float> latFrac(bd);
+    // Per-axis lattice cell + fraction of every voxel centre.  Thread-local so a chunk build
+    // does not allocate them (workers and the render thread share one heap lock).
+    static thread_local std::vector<int> latCell;
+    static thread_local std::vector<float> latFrac;
+    if (latCell.size() < bd) {
+        latCell.resize(bd);
+        latFrac.resize(bd);
+    }
     for (uint32_t i = 0; i < bd; ++i) {
         latCell[i] = static_cast<int>(i) / P.stride;
         latFrac[i] = (static_cast<float>(static_cast<int>(i) % P.stride) + 0.5f) / static_cast<float>(P.stride);

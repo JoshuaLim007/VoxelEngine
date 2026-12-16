@@ -86,7 +86,11 @@ public:
     template <typename... Args>
     void write(const std::string& label, Args&&... args)
     {
-		std::lock_guard<std::mutex> lock(write_lock);
+        // Capture and the monte-carlo run turn logging off.  Skip the lock and the string
+        // build so a disabled logger does not allocate on the render thread.
+        if (!enabled)
+            return;
+        std::lock_guard<std::mutex> lock(write_lock);
         if (!enabled)
             return;
 
