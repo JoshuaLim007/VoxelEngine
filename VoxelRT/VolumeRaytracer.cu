@@ -132,16 +132,6 @@ __global__ void dispatch(const float3 *__restrict__ origins, const float3 *__res
     }
 }
 
-// Inverse of Part1By2: collects every third bit (de-interleaves a Morton code coordinate).
-__device__ inline uint32_t Compact1By2Device(uint32_t x)
-{
-    x &= 0x00249249u;
-    x = (x ^ (x >> 2)) & 0x000C30C3u;
-    x = (x ^ (x >> 4)) & 0x0000F00Fu;
-    x = (x ^ (x >> 8)) & 0x000000FFu;
-    return x;
-}
-
 __device__ bool aabb_contains(const float3 &pos, const float3 &min, const float3 &max)
 {
     return pos.x >= min.x && pos.x <= max.x && pos.y >= min.y && pos.y <= max.y && pos.z >= min.z && pos.z <= max.z;
@@ -794,6 +784,8 @@ __device__ bool RaytraceCascadeImpl(int maxSteps, float3 origin, float3 ray,
     const int lW = dims.x;
     const int lH = dims.y;
     const int lD = dims.z;
+    const int tilesX = lW >> 3;
+    const int tilesY = lH >> 3;
 
     // ---- Clip start to the low-res grid AABB ----
     float3 start_normal = entryNormal;
@@ -893,7 +885,10 @@ __device__ bool RaytraceCascadeImpl(int maxSteps, float3 origin, float3 ray,
         if (tcy >= lH) tcy -= lH;
         if (tcz >= lD) tcz -= lD;
 
-        const uint32_t chunkIdx = GetSampleIndex(tcx, tcy, tcz, lW, lH);
+        const uint32_t chunkIdx = ((static_cast<uint32_t>(tcx) >> 3)
+            + (static_cast<uint32_t>(tcy) >> 3) * static_cast<uint32_t>(tilesX)
+            + (static_cast<uint32_t>(tcz) >> 3) * static_cast<uint32_t>(tilesX) * static_cast<uint32_t>(tilesY)) * 512u
+            + Morton3D_8(static_cast<uint32_t>(tcx) & 7u, static_cast<uint32_t>(tcy) & 7u, static_cast<uint32_t>(tcz) & 7u);
         const bool occupied = ((LoadU32(gridRaw + (chunkIdx >> 5)) >> (chunkIdx & 31)) & 1u) != 0;
 
         // Bounded walk (fallback segment): stop at the first cell entered after the limit.
@@ -984,10 +979,11 @@ __device__ bool RaytraceCascadeImpl(int maxSteps, float3 origin, float3 ray,
             const int dSC = (int)(scd & 0x7Fu);
             if (dSC > 0)
             {
-                const uint32_t m = chunkIdx & 511u;
-                const int lx = (int)Compact1By2Device(m);
-                const int ly = (int)Compact1By2Device(m >> 1);
-                const int lz = (int)Compact1By2Device(m >> 2);
+                // chunkIdx is a tiled Morton code of (tcx, tcy, tcz), so the local
+                // coordinates are just the low 3 bits of the physical cell.
+                const int lx = tcx & 7;
+                const int ly = tcy & 7;
+                const int lz = tcz & 7;
                 const int face = min(min(min(lx, 7 - lx), min(ly, 7 - ly)), min(lz, 7 - lz));
                 d = max(d, 8 * (dSC - 1) + 1 + face);
             }

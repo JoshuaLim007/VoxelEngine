@@ -14,7 +14,9 @@
     <CudaCompile Include="BloomPassOptical.cu" />
     <CudaCompile Include="ChunkStreamingManager.cu" />
     <CudaCompile Include="cuda_noise.cu" />
-    <CudaCompile Include="VolumeRaytracer.cu" />
+    <CudaCompile Include="VolumeRaytracer.cu">
+      <ExcludedFromBuild>true</ExcludedFromBuild>
+    </CudaCompile>
     <CudaCompile Include="Renderer.cu" />
     <CudaCompile Include="PostProcess.cu" />
     <CudaCompile Include="VoxelWorldBuilder.cu" />

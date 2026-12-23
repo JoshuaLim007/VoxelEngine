@@ -1283,3 +1283,7 @@ void Graphics::RenderScreen(VoxelRaytracer3D* rt, uint32_t screen_width, uint32_
 	screenDispatch << <numBlocks, blockSize >> > (origin, camera_fwd, camera_up, camera_right,
 		d_screen_texture, buffer, bufferData, bufferDataBounds, factor);
 }
+
+// Same translation unit as the cascade kernel so the tracer can be inlined into it.
+// VolumeRaytracer.cu is not compiled on its own.
+#include "VolumeRaytracer.cu"
