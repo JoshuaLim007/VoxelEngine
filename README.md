@@ -37,6 +37,29 @@ WASD + QE move (Shift = x128, mouse wheel = speed x2 / x0.5, from walking pace t
 
 `VoxelApp.exe --monte-carlo N [--mc-seed S] [--mc-radius metres] [--mc-dwell frames] [--mc-stutter-ms X] [--profile out.csv]` teleports to N random poses (uniform disc, default radius 30 km, most of them just above the ground and a quarter of them 200 m–2 km up, random yaw and pitch) and stays `--mc-dwell` frames at each (default 48). Every frame records update, eviction, scan, queue rebuild, integrate, upload, submit, present and the GPU kernel. A frame whose wall time exceeds `--mc-stutter-ms` (default 16.7) is a stutter; the slowest frames are printed with the stage that dominated. `--profile` writes the table once at the end.
 
+### Agent control
+Coding agents should drive the app through files and JSON, not by clicking the window. `--hidden` keeps a GL context without showing the window.
+
+`VoxelApp.exe --observe agent-out [--pos x y z] [--yaw d] [--pitch d] [--settle-frames n] [--hidden]` waits until streaming settles, then writes an observation bundle and exits: `0001_shaded.png`, `0001_overlay.png` (HUD burned in), `0001_contact.png` (shaded | LOD | normals | steps), the debug-view PNGs, `0001_state.json` and `0001_profile.json`.
+
+`VoxelApp.exe --agent [--observe-dir agent-out] [--hidden]` keeps the process alive. Send one JSON object per line on stdin; each command replies with one JSON line on stdout. Camera units are world units (`WORLD_SCALE` = 10 per metre); yaw/pitch are degrees.
+
+```
+{"id":1,"op":"hello"}
+{"id":2,"op":"set_pose","x":0,"y":120,"z":0,"yaw":45,"pitch":-10}
+{"id":3,"op":"look_at","x":100,"y":40,"z":200}
+{"id":4,"op":"move","forward":20,"right":0,"up":0}
+{"id":5,"op":"settle"}
+{"id":6,"op":"observe"}
+{"id":7,"op":"observe","views":"all"}
+{"id":8,"op":"state"}
+{"id":9,"op":"set","debug_view":4,"fxaa":true,"bloom":true}
+{"id":10,"op":"profile_dump"}
+{"id":11,"op":"quit"}
+```
+
+A typical agent loop is: start `--agent`, `set_pose`, `settle`, `observe`, open `contact.png` and `state.json`, then `profile_dump` if frames hitch. `wait` takes `"frames": n`. `profile_dump` accepts `"timeline": true` to also write a Chrome trace.
+
 ### ToDo list:
 - Fully modifiable terrain / chunk persistence
 - PBR lighting

@@ -1,0 +1,117 @@
+{
+  "skills": {
+    "clean-code": {
+      "commit": "3071c6610129602fa661b5a790657e268e6e0e54",
+      "computedHash": "89dffc873e2c16e0c40e653a56f27dc284f812f2b1fa31a5ffa6cc97e81c665f",
+      "skillPath": "skills/clean-code/SKILL.md",
+      "source": "sickn33/agentic-awesome-skills",
+      "sourceType": "github"
+    },
+    "code-reviewer": {
+      "commit": "3071c6610129602fa661b5a790657e268e6e0e54",
+      "computedHash": "81761c0d36a696d4e98ca459dd0e1b3aabe9621db8a9bb4b5700073cfffedc71",
+      "skillPath": "skills/code-reviewer/SKILL.md",
+      "source": "sickn33/agentic-awesome-skills",
+      "sourceType": "github"
+    },
+    "concise-planning": {
+      "commit": "3071c6610129602fa661b5a790657e268e6e0e54",
+      "computedHash": "364c7f00c5155bc646a25e9412f1b0760810bb53e0cfd93d38c7d59089888e44",
+      "skillPath": "skills/concise-planning/SKILL.md",
+      "source": "sickn33/agentic-awesome-skills",
+      "sourceType": "github"
+    },
+    "cpp-pro": {
+      "commit": "3071c6610129602fa661b5a790657e268e6e0e54",
+      "computedHash": "569fa040494564e482f14e905f49a605984506ef37cb2739ac124d818403c280",
+      "skillPath": "skills/cpp-pro/SKILL.md",
+      "source": "sickn33/agentic-awesome-skills",
+      "sourceType": "github"
+    },
+    "game-ai": {
+      "commit": "3071c6610129602fa661b5a790657e268e6e0e54",
+      "computedHash": "f0d99ce03dc74041d07f8ee5f086b38e17a63cd8f79e7c2273c60fcc23f0ff8a",
+      "skillPath": "skills/game-ai/SKILL.md",
+      "source": "sickn33/agentic-awesome-skills",
+      "sourceType": "github"
+    },
+    "game-development": {
+      "commit": "3071c6610129602fa661b5a790657e268e6e0e54",
+      "computedHash": "5e344d1b0c18cbb2dc1d73829b0144d9804f0027b09a8169421068094d0a36d9",
+      "skillPath": "skills/game-development/SKILL.md",
+      "source": "sickn33/agentic-awesome-skills",
+      "sourceType": "github"
+    },
+    "gamedev-performance-optimization": {
+      "commit": "3071c6610129602fa661b5a790657e268e6e0e54",
+      "computedHash": "e17a844838f5ee6db1f5250c2671e95b7fded111b324b3fac2829de4d8551f41",
+      "skillPath": "skills/gamedev-performance-optimization/SKILL.md",
+      "source": "sickn33/agentic-awesome-skills",
+      "sourceType": "github"
+    },
+    "memory-safety-patterns": {
+      "commit": "3071c6610129602fa661b5a790657e268e6e0e54",
+      "computedHash": "2fe1b54381dfbb7e66edd6ff2fdbd2db168cade404f074a0e02bdc8986b34eef",
+      "skillPath": "skills/memory-safety-patterns/SKILL.md",
+      "source": "sickn33/agentic-awesome-skills",
+      "sourceType": "github"
+    },
+    "performance-engineer": {
+      "commit": "3071c6610129602fa661b5a790657e268e6e0e54",
+      "computedHash": "54d9d761fd218966857c4561e61ccc68c6fd82973b6fc06e3d933f1d3b6adf87",
+      "skillPath": "skills/performance-engineer/SKILL.md",
+      "source": "sickn33/agentic-awesome-skills",
+      "sourceType": "github"
+    },
+    "physics-tuning": {
+      "commit": "3071c6610129602fa661b5a790657e268e6e0e54",
+      "computedHash": "edb988b12dc8b6bed248f971763b246a49ed40dbc5509848e61f8cec14598a7e",
+      "skillPath": "skills/physics-tuning/SKILL.md",
+      "source": "sickn33/agentic-awesome-skills",
+      "sourceType": "github"
+    },
+    "procedural-gen": {
+      "commit": "3071c6610129602fa661b5a790657e268e6e0e54",
+      "computedHash": "e53f050ece9ba9bea2a14c1a1eef70676ae917356357e8b636df5ccac4258f5a",
+      "skillPath": "skills/procedural-gen/SKILL.md",
+      "source": "sickn33/agentic-awesome-skills",
+      "sourceType": "github"
+    },
+    "security-audit": {
+      "commit": "3071c6610129602fa661b5a790657e268e6e0e54",
+      "computedHash": "b61baa672b9846b5312eebe9986b0dd90e0b3e6765f53100e700bd2ee0238bc6",
+      "skillPath": "skills/security-audit/SKILL.md",
+      "source": "sickn33/agentic-awesome-skills",
+      "sourceType": "github"
+    },
+    "shader-programming": {
+      "commit": "3071c6610129602fa661b5a790657e268e6e0e54",
+      "computedHash": "22332e6fe1373d350ba5cd6ee82d0575bd9280de3f587861dcf0d47ccdb82dc2",
+      "skillPath": "skills/shader-programming/SKILL.md",
+      "source": "sickn33/agentic-awesome-skills",
+      "sourceType": "github"
+    },
+    "software-architecture": {
+      "commit": "3071c6610129602fa661b5a790657e268e6e0e54",
+      "computedHash": "40be1419eb2f838380080eeb3b9f87b4fea347f784e0e8e3eeb974bf43c17daa",
+      "skillPath": "skills/software-architecture/SKILL.md",
+      "source": "sickn33/agentic-awesome-skills",
+      "sourceType": "github"
+    },
+    "systematic-debugging": {
+      "commit": "3071c6610129602fa661b5a790657e268e6e0e54",
+      "computedHash": "f156367199875b631a79f046b1b0d8f3e99658b17fff17930899edc6f894fbd8",
+      "skillPath": "skills/systematic-debugging/SKILL.md",
+      "source": "sickn33/agentic-awesome-skills",
+      "sourceType": "github"
+    },
+    "test-driven-development": {
+      "commit": "3071c6610129602fa661b5a790657e268e6e0e54",
+      "computedHash": "d98b7c9811ef44de441899262b407b5c329c842cfa8eee89f3c4541e22b2bebb",
+      "skillPath": "skills/test-driven-development/SKILL.md",
+      "source": "sickn33/agentic-awesome-skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
