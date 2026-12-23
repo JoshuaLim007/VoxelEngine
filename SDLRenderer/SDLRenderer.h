@@ -7,7 +7,16 @@
 
 struct PixelData
 {
-    uint8_t b, g, r, a;
+    uint16_t b, g, r, a;
+	static constexpr int CHANNEL_COUNT = 4;
+    static constexpr float HDR_MAX = 16.0f;
+    static float to_float(uint16_t v) {
+        return (float)v * (HDR_MAX / 65535.0f);
+    }
+    static uint16_t from_float(float v) {
+        v = fminf(fmaxf(v, 0.0f), HDR_MAX);
+        return (uint16_t)roundf(v * (65535.0f / HDR_MAX));
+    }
 };
 class Renderer;
 struct CallbackData

@@ -7,6 +7,7 @@
 #include "ChunkStreamingManager.cuh"
 #include "PostProcess.cuh"
 #include "TerrainGenerator.h"
+#include "BloomPassOptical.cuh"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -176,6 +177,7 @@ static void DumpTimeline()
     } else {
         std::printf("[Timeline] could not write %s\n", p.Path());
     }
+	getchar();
 }
 
 static std::string FrameStats(std::vector<double> t);
@@ -338,10 +340,12 @@ int main(int argc, char **argv)
     streamingMgr.WaitForInitialChunks(cam_pos.x, cam_pos.y, cam_pos.z, /*radius_sc=*/1);
 
     GPUDDA::Graphics::Environment env{};
-    env.LightDirection = {1, 1, 1};
-    env.LightDirection = normalize(env.LightDirection);
-    env.LightColor = {2, 2, 2};
-    env.AmbientColor = {0.9f, 0.95f, 1.1f};
+    env.LightDirection =
+        normalize(make_float3(0.35f, 0.65f, 0.60f));
+    env.LightColor =
+        make_float3(1.0f, 0.97f, 0.92f) * 10.0f;
+    env.AmbientColor =
+        make_float3(0.25f, 0.32f, 0.45f);
     GPUDDA::Graphics::SetEnvironment(env);
     GPUDDA::Graphics::SetFOV(kFovDegrees);
     int debugView = opts.debugView >= 0 ? opts.debugView : (opts.lodDebug ? 1 : 0);
@@ -363,7 +367,13 @@ int main(int argc, char **argv)
     GPUDDA::Graphics::PostProcessor postProcessor;
     GPUDDA::Graphics::PostProcessPass *fxaaPass =
         postProcessor.AddPass(std::make_unique<GPUDDA::Graphics::FXAAPass>());
+    GPUDDA::Graphics::PostProcessPass *tonePass =
+		postProcessor.AddPass(std::make_unique<GPUDDA::Graphics::ToneMappingPass>());
+    GPUDDA::Graphics::PostProcessPass* bloomPass =
+		postProcessor.AddPass(std::make_unique<GPUDDA::Graphics::BloomPass>());
     fxaaPass->enabled = opts.fxaa;
+	tonePass->enabled = true;
+	bloomPass->enabled = true;
     bool clicking = false;
     bool lodDebugView = opts.lodDebug;
     // Mouse wheel scales the flight speed; with a view distance of millions of units it
@@ -439,6 +449,7 @@ int main(int argc, char **argv)
 
     renderer.AddRenderEventCallback([&](const CallbackData &data) {
         GPUDDA::FrameProfiler::Get().BeginFrame(static_cast<uint64_t>(evFrame));
+		GPUDDA::CpuScope frameScope("frame");
         {
         GPUDDA::CpuScope inputScope("input");
         SDL_Event e;

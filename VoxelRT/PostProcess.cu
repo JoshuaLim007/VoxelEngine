@@ -12,12 +12,12 @@ namespace
 	constexpr float kSubpixelQuality  = 0.75f;
 	constexpr int   kSearchSteps      = 12;
 
-	__device__ __forceinline__ float3 loadRGB(const BGRA8888* p, int w, int h, int x, int y)
+	__device__ __forceinline__ float3 loadRGB(const BGRA16u* p, int w, int h, int x, int y)
 	{
 		x = min(max(x, 0), w - 1);
 		y = min(max(y, 0), h - 1);
-		const BGRA8888 c = p[y * w + x];
-		return make_float3(c.r, c.g, c.b) * (1.0f / 255.0f);
+		const BGRA16u c = p[y * w + x];
+		return c.to_float3();
 	}
 
 	__device__ __forceinline__ float luma(float3 c)
@@ -25,12 +25,12 @@ namespace
 		return sqrtf(fmaxf(dot(c, make_float3(0.299f, 0.587f, 0.114f)), 0.0f));
 	}
 
-	__device__ __forceinline__ float lumaAt(const BGRA8888* p, int w, int h, int x, int y)
+	__device__ __forceinline__ float lumaAt(const BGRA16u* p, int w, int h, int x, int y)
 	{
 		return luma(loadRGB(p, w, h, x, y));
 	}
 
-	__device__ __forceinline__ float3 sampleBilinear(const BGRA8888* p, int w, int h, float fx, float fy)
+	__device__ __forceinline__ float3 sampleBilinear(const BGRA16u* p, int w, int h, float fx, float fy)
 	{
 		fx -= 0.5f; fy -= 0.5f;
 		const int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
@@ -40,7 +40,7 @@ namespace
 		return lerp(a, b, ty);
 	}
 
-	__global__ void fxaaKernel(const BGRA8888* src, BGRA8888* dst, int w, int h)
+	__global__ void fxaaKernel(const BGRA16u* src, BGRA16u* dst, int w, int h)
 	{
 		const int x = blockIdx.x * blockDim.x + threadIdx.x;
 		const int y = blockIdx.y * blockDim.y + threadIdx.y;
@@ -126,21 +126,29 @@ namespace
 		if (horizontal) sy += finalOffset * stepSign; else sx += finalOffset * stepSign;
 
 		const float3 c = sampleBilinear(src, w, h, sx, sy);
-		BGRA8888 o;
-		o.r = (uint8_t)(clamp(c.x, 0.0f, 1.0f) * 255.0f + 0.5f);
-		o.g = (uint8_t)(clamp(c.y, 0.0f, 1.0f) * 255.0f + 0.5f);
-		o.b = (uint8_t)(clamp(c.z, 0.0f, 1.0f) * 255.0f + 0.5f);
+		BGRA16u o;
+		const float max_f = static_cast<float>(0xffff / 0xff);
+		o.r = BGRA16u::from_float(c.x);
+		o.g = BGRA16u::from_float(c.y);
+		o.b = BGRA16u::from_float(c.z);
 		o.a = src[y * w + x].a;
 		dst[y * w + x] = o;
 	}
 
-	__global__ void presentKernel(const BGRA8888* src, cudaSurfaceObject_t dst, int w, int h)
+	__device__ float3 linearToSRGB(float3 color);
+
+	__global__ void presentKernel(const BGRA16u* src, cudaSurfaceObject_t dst, int w, int h)
 	{
 		const int x = blockIdx.x * blockDim.x + threadIdx.x;
 		const int y = blockIdx.y * blockDim.y + threadIdx.y;
 		if (x >= w || y >= h) return;
-		const BGRA8888 c = src[y * w + x];
-		surf2Dwrite(make_uchar4(c.r, c.g, c.b, 255), dst, x * (int)sizeof(uchar4), y);
+		float3 c = loadRGB(src, w, h, x, y);
+		c.x = clamp(c.x, 0.0f, 1.0f);
+		c.y = clamp(c.y, 0.0f, 1.0f);
+		c.z = clamp(c.z, 0.0f, 1.0f);
+		c = linearToSRGB(c);
+		// Write to the surface as uchar4 (BGRA8 format).
+		surf2Dwrite(make_uchar4(c.x * 255.0f, c.y * 255.0f, c.z * 255.0f, 255), dst, x * (int)sizeof(uchar4), y);
 	}
 }
 
@@ -149,7 +157,315 @@ void GPUDDA::Graphics::PresentToSurface(const void* bgra, cudaSurfaceObject_t su
 {
 	const dim3 block(32, 8, 1);
 	const dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y, 1);
-	presentKernel<<<grid, block, 0, stream>>>(static_cast<const BGRA8888*>(bgra), surface, (int)width, (int)height);
+	presentKernel<<<grid, block, 0, stream>>>(static_cast<const BGRA16u*>(bgra), surface, (int)width, (int)height);
+}
+
+namespace {
+
+	__device__ float3 linearToSRGB(float3 color)
+	{
+		const float3 low = color * 12.92f;
+
+		const float3 high =
+			1.055f * make_float3(
+				powf(fmaxf(color.x, 0.0f), 1.0f / 2.4f),
+				powf(fmaxf(color.y, 0.0f), 1.0f / 2.4f),
+				powf(fmaxf(color.z, 0.0f), 1.0f / 2.4f)
+			) - make_float3(0.055f);
+
+		return make_float3(
+			color.x <= 0.0031308f ? low.x : high.x,
+			color.y <= 0.0031308f ? low.y : high.y,
+			color.z <= 0.0031308f ? low.z : high.z
+		);
+	}
+
+	__device__ __forceinline__ float3 ACESRRTAndODTFit(float3 v)
+	{
+		const float3 a = make_float3(
+			v.x * (v.x + 0.0245786f) - 0.000090537f,
+			v.y * (v.y + 0.0245786f) - 0.000090537f,
+			v.z * (v.z + 0.0245786f) - 0.000090537f
+		);
+
+		const float3 b = make_float3(
+			v.x * (0.983729f * v.x + 0.4329510f) + 0.238081f,
+			v.y * (0.983729f * v.y + 0.4329510f) + 0.238081f,
+			v.z * (0.983729f * v.z + 0.4329510f) + 0.238081f
+		);
+
+		return make_float3(
+			a.x / b.x,
+			a.y / b.y,
+			a.z / b.z
+		);
+	}
+
+	__device__ __forceinline__ float3 ACESFitted(float3 color)
+	{
+		// Input: Linear sRGB / Rec.709.
+
+		// ---------------------------------------------------------
+		// 1. sRGB -> XYZ -> D65 to D60 -> AP1 -> RRT saturation
+		// ---------------------------------------------------------
+
+		color = make_float3(
+			0.59719f * color.x + 0.35458f * color.y + 0.04823f * color.z,
+			0.07600f * color.x + 0.90834f * color.y + 0.01566f * color.z,
+			0.02840f * color.x + 0.13383f * color.y + 0.83777f * color.z
+		);
+
+		// ---------------------------------------------------------
+		// 2. Approximate ACES RRT + ODT tone scale
+		// ---------------------------------------------------------
+
+		color = ACESRRTAndODTFit(color);
+
+		// ---------------------------------------------------------
+		// 3. ODT saturation -> XYZ -> D60 to D65 -> sRGB
+		// ---------------------------------------------------------
+
+		color = make_float3(
+			1.60475f * color.x - 0.53108f * color.y - 0.07367f * color.z,
+			-0.10208f * color.x + 1.10813f * color.y - 0.00605f * color.z,
+			-0.00327f * color.x - 0.07276f * color.y + 1.07602f * color.z
+		);
+
+		// ---------------------------------------------------------
+		// 4. Display gamut clipping
+		// ---------------------------------------------------------
+
+		return make_float3(
+			fminf(fmaxf(color.x, 0.0f), 1.0f),
+			fminf(fmaxf(color.y, 0.0f), 1.0f),
+			fminf(fmaxf(color.z, 0.0f), 1.0f)
+		);
+	}
+
+	__device__ float3 agxInset(float3 c)
+	{
+		return make_float3(
+			0.8566271533f * c.x +
+			0.0951212405f * c.y +
+			0.0482516061f * c.z,
+
+			0.1373189729f * c.x +
+			0.7612419906f * c.y +
+			0.1014390365f * c.z,
+
+			0.1118982130f * c.x +
+			0.0767994186f * c.y +
+			0.8113023684f * c.z
+		);
+	}
+
+	__device__ float3 agxOutset(float3 c)
+	{
+		return make_float3(
+			1.1271005818f * c.x
+			- 0.1106066431f * c.y
+			- 0.0164939387f * c.z,
+
+			-0.1413297635f * c.x
+			+ 1.1578237022f * c.y
+			- 0.0164939387f * c.z,
+
+			-0.1413297635f * c.x
+			- 0.1106066431f * c.y
+			+ 1.2519364066f * c.z
+		);
+	}
+
+	__device__ float agxSigmoid(float x)
+	{
+		const float x2 = x * x;
+		const float x3 = x2 * x;
+		const float x4 = x2 * x2;
+		const float x5 = x4 * x;
+		const float x6 = x3 * x3;
+
+		return
+			15.5f * x6
+			- 40.14f * x5
+			+ 31.96f * x4
+			- 6.868f * x3
+			+ 0.4298f * x2
+			+ 0.1191f * x
+			- 0.00232f;
+	}
+
+	__device__ float3 agxPunchy(float3 color)
+	{
+		// Luminance before grading.
+		const float luma =
+			0.2126f * color.x +
+			0.7152f * color.y +
+			0.0722f * color.z;
+
+		// Contrast adjustment.
+		const float3 graded = make_float3(
+			powf(fmaxf(color.x, 0.0f), 1.35f),
+			powf(fmaxf(color.y, 0.0f), 1.35f),
+			powf(fmaxf(color.z, 0.0f), 1.35f)
+		);
+
+		// Saturation adjustment.
+		constexpr float saturation = 1.4f;
+
+		return make_float3(
+			luma + saturation * (graded.x - luma),
+			luma + saturation * (graded.y - luma),
+			luma + saturation * (graded.z - luma)
+		);
+	}
+
+	__device__ float3 AgX(float3 color)
+	{
+		// Linear sRGB -> Linear Rec.2020
+		color = make_float3(
+			0.627404f * color.x + 0.329283f * color.y + 0.043313f * color.z,
+			0.069097f * color.x + 0.919540f * color.y + 0.011362f * color.z,
+			0.016391f * color.x + 0.088013f * color.y + 0.895595f * color.z
+		);
+
+		// AgX input transform.
+		color = agxInset(color);
+
+		// Logarithmic encoding.
+		constexpr float minEV = -12.47393f;
+		constexpr float maxEV = 4.026069f;
+		constexpr float invRange = 1.0f / (maxEV - minEV);
+
+		color.x = log2f(fmaxf(color.x, 1e-10f));
+		color.y = log2f(fmaxf(color.y, 1e-10f));
+		color.z = log2f(fmaxf(color.z, 1e-10f));
+
+		color.x = clamp((color.x - minEV) * invRange, 0.0f, 1.0f);
+		color.y = clamp((color.y - minEV) * invRange, 0.0f, 1.0f);
+		color.z = clamp((color.z - minEV) * invRange, 0.0f, 1.0f);
+
+		// AgX contrast sigmoid.
+		color = make_float3(
+			agxSigmoid(color.x),
+			agxSigmoid(color.y),
+			agxSigmoid(color.z)
+		);
+
+		// AgX Punchy look.
+		color = agxPunchy(color);
+
+		// AgX output transform.
+		color = agxOutset(color);
+
+		// Linearize AgX's intermediate 2.2-gamma encoding.
+		color.x = powf(fmaxf(color.x, 0.0f), 2.2f);
+		color.y = powf(fmaxf(color.y, 0.0f), 2.2f);
+		color.z = powf(fmaxf(color.z, 0.0f), 2.2f);
+
+		// Linear Rec.2020 -> Linear sRGB.
+		color = make_float3(
+			1.660491f * color.x - 0.587641f * color.y - 0.072850f * color.z,
+			-0.124550f * color.x + 1.132900f * color.y - 0.008349f * color.z,
+			-0.018151f * color.x - 0.100579f * color.y + 1.118730f * color.z
+		);
+
+		// Display gamut clipping.
+		return make_float3(
+			clamp(color.x, 0.0f, 1.0f),
+			clamp(color.y, 0.0f, 1.0f),
+			clamp(color.z, 0.0f, 1.0f)
+		);
+	}
+
+	__device__ float test_ramp(float y) {
+		return lerp(0, 100.0f, y);
+	}
+
+	__global__ void toneMappingKernel(
+		const BGRA16u* src,
+		BGRA16u* dst,
+		int w,
+		int h)
+	{
+		const int x = blockIdx.x * blockDim.x + threadIdx.x;
+		const int y = blockIdx.y * blockDim.y + threadIdx.y;
+
+		if (x >= w || y >= h)
+			return;
+
+		const BGRA16u c = src[y * w + x];
+
+		// Linear HDR input.
+		float3 color = c.to_float3();
+
+#ifdef DEBUG_TONEMAP
+
+		// Filmic tonemapping.
+		float3 mapped = color;
+		if (x < 0.33f * w) {
+			float xw = 0.33f * w;
+			float tx = (float)x / xw;
+			float v = test_ramp((float)y / h);
+			if (tx < 0.33f) {
+				color = make_float3(v, 0, 0);
+			}
+			else if(tx < 0.66f) {
+				color = make_float3(0, v, 0);
+			}
+			else {
+				color = make_float3(0, 0, v);
+			}
+			color = color / (color + make_float3(1.0f));
+			//color *= exp2f(-1.0f);
+			mapped = color;
+		}
+		else if(x < 0.66f * w) {
+			float xw = 0.33f * w;
+			float tx = (float)(x - 0.33f * w) / xw;
+			float v = test_ramp((float)y / h);
+			if (tx < 0.33f) {
+				color = make_float3(v, 0, 0);
+			}
+			else if (tx < 0.66f) {
+				color = make_float3(0, v, 0);
+			}
+			else {
+				color = make_float3(0, 0, v);
+			}
+			//color *= exp2f(-1.0f);
+			mapped = AgX(color);
+		}
+		else{
+			float xw = 0.33f * w;
+			float tx = (float)(x - 0.66f * w) / xw;
+			float v = test_ramp((float)y / h);
+			if (tx < 0.33f) {
+				color = make_float3(v, 0, 0);
+			}
+			else if (tx < 0.66f) {
+				color = make_float3(0, v, 0);
+			}
+			else {
+				color = make_float3(0, 0, v);
+			}
+			//color *= exp2f(-1.0f);
+			mapped = ACESFitted(color);
+		}
+
+#else
+		color *= exp2f(-1.5f);
+		float3 mapped = AgX(color);
+#endif
+
+		BGRA16u o;
+		o.r = BGRA16u::from_float(mapped.x);
+		o.g = BGRA16u::from_float(mapped.y);
+		o.b = BGRA16u::from_float(mapped.z);
+		o.a = c.a;
+
+		dst[y * w + x] = o;
+	}
+
 }
 
 void FXAAPass::Apply(const void* src, void* dst, uint32_t width, uint32_t height, cudaStream_t stream)
@@ -157,7 +473,15 @@ void FXAAPass::Apply(const void* src, void* dst, uint32_t width, uint32_t height
 	const dim3 block(16, 16, 1);
 	const dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y, 1);
 	fxaaKernel<<<grid, block, 0, stream>>>(
-		static_cast<const BGRA8888*>(src), static_cast<BGRA8888*>(dst), (int)width, (int)height);
+		static_cast<const BGRA16u*>(src), static_cast<BGRA16u*>(dst), (int)width, (int)height);
+}
+
+void ToneMappingPass::Apply(const void* src, void* dst, uint32_t width, uint32_t height, cudaStream_t stream)
+{
+	const dim3 block(16, 16, 1);
+	const dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y, 1);
+	toneMappingKernel<<<grid, block, 0, stream>>>(
+		static_cast<const BGRA16u*>(src), static_cast<BGRA16u*>(dst), (int)width, (int)height);
 }
 
 PostProcessor::~PostProcessor()
@@ -168,7 +492,12 @@ PostProcessor::~PostProcessor()
 PostProcessPass* PostProcessor::AddPass(std::unique_ptr<PostProcessPass> pass)
 {
 	m_passes.push_back(std::move(pass));
-	return m_passes.back().get();
+	auto ret_pass = m_passes.back().get();
+	//sort passes by priority so that lower priority passes run first
+	std::sort(m_passes.begin(), m_passes.end(), [](const auto& a, const auto& b) {
+		return a->get_priority() < b->get_priority();
+	});
+	return ret_pass;
 }
 
 PostProcessPass* PostProcessor::FindPass(const std::string& name)
@@ -179,7 +508,7 @@ PostProcessPass* PostProcessor::FindPass(const std::string& name)
 
 void PostProcessor::Resize(uint32_t width, uint32_t height)
 {
-	const size_t bytes = (size_t)width * height * sizeof(BGRA8888);
+	const size_t bytes = (size_t)width * height * sizeof(BGRA16u);
 	if (bytes == m_bytes) return;
 	for (void*& b : m_buffers)
 	{

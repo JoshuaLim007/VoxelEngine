@@ -19,13 +19,13 @@ namespace {
 // (voxels per metre), so the voxels are 1/kWorldScale m (micro voxels).
 // ---------------------------------------------------------------------------
 constexpr double kWorldScale   = WORLD_SCALE;
-constexpr double kHeightBase   = 500.0 * kWorldScale;   // mean ground height
-constexpr double kHeightAmp    = 750.0 * kWorldScale;   // fBm multiplier (peaks ~1-2 km)
+constexpr double kHeightBase   = 200.0 * kWorldScale;   // mean ground height
+constexpr double kHeightAmp    = 1050.0 * kWorldScale;   // fBm multiplier (peaks ~1-2 km)
 constexpr double kHeightWave   = 2500.0 * kWorldScale;  // wavelength of the first fBm octave
 constexpr int    kMaxOctaves   = 13;      // down to ~0.6 m wavelength (6 voxels) at 10 voxels per metre
 // Octaves shorter than kSmoothWave lose amplitude faster than they lose wavelength, so the ground is
 // smoother at the metre scale (gentle grassy slopes) while the large shapes keep their relief.
-constexpr double kSmoothWave   = 300.0 * kWorldScale;
+constexpr double kSmoothWave   = 600.0 * kWorldScale;
 constexpr double kFineGain     = 0.42;
 // Amplitude of the next fBm octave, given the current one and the next wavelength.
 constexpr double NextOctaveAmp(double amp, double nextWave) {
@@ -53,7 +53,7 @@ constexpr double HeightSumBound() {
 constexpr double kGlobalMinH   = kHeightBase - HeightSumBound() * kHeightAmp;
 constexpr double kGlobalMaxH   = kHeightBase + HeightSumBound() * kHeightAmp;
 
-constexpr double kOverhangAmp  = 8.0 * kWorldScale;    // max vertical displacement of the surface (small ledges)
+constexpr double kOverhangAmp  = 1.0 * kWorldScale;    // max vertical displacement of the surface (small ledges)
 // Caves are a shallow band under the surface: they can only be seen where they open to it, and
 // every carved brick costs generation time and pool memory (a 600 m band cost ~3/4 of both).
 constexpr double kCaveMinDepth = 3.0 * kWorldScale;     // tunnels start this far below the surface

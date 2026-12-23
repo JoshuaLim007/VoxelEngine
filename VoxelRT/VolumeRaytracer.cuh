@@ -307,7 +307,7 @@ namespace GPUDDA {
 	};
 
 	// Number of LOD levels a super-chunk can be generated at (brick dim 32 >> lod).
-	constexpr uint32_t LOD_COUNT = 5;
+	constexpr uint32_t LOD_COUNT = 7;
 	constexpr size_t MAX_STEPS = 2048;
 
 	template<typename T, size_t N>

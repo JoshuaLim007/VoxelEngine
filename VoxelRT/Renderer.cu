@@ -85,18 +85,19 @@ __device__ void getRayDirectionOrtho(float3 fwd, float3 up, float3 right, float2
 __device__ void setPixelColor(void* screen_texture, uint32_t screen_width, uint32_t screen_height, int x, int y,
 	float3 color)
 {
-	GPUDDA::Graphics::BGRA8888* pixels = (GPUDDA::Graphics::BGRA8888*)screen_texture;
+	GPUDDA::Graphics::BGRA16u* pixels = (GPUDDA::Graphics::BGRA16u*)screen_texture;
 	if (x >= screen_width || y >= screen_height) return;
 
-	GPUDDA::Graphics::BGRA8888* pixel = &pixels[y * screen_width + x];
-	color.x = fminf(fmaxf(color.x, 0), 1);
-	color.y = fminf(fmaxf(color.y, 0), 1);
-	color.z = fminf(fmaxf(color.z, 0), 1);
+	GPUDDA::Graphics::BGRA16u* pixel = &pixels[y * screen_width + x];
 
-	pixel->r = color.x * 255;
-	pixel->g = color.y * 255;
-	pixel->b = color.z * 255;
-	pixel->a = 255;
+	uint16_t r = GPUDDA::Graphics::BGRA16u::from_float(color.x);// static_cast<uint16_t>(fminf(fmaxf(color.x * 255.0f, 0.0f), 65535.0f));
+	uint16_t g = GPUDDA::Graphics::BGRA16u::from_float(color.y);// static_cast<uint16_t>(fminf(fmaxf(color.y * 255.0f, 0.0f), 65535.0f));
+	uint16_t b = GPUDDA::Graphics::BGRA16u::from_float(color.z);// static_cast<uint16_t>(fminf(fmaxf(color.z * 255.0f, 0.0f), 65535.0f));
+
+	pixel->r = r;
+	pixel->g = g;
+	pixel->b = b;
+	pixel->a = GPUDDA::Graphics::BGRA16u::from_float(1.0f);
 }
 
 __device__ float3 calculateColor(float3 camPos, float3 normal, float3 position, VoxelBuffer3D* chunks,
@@ -194,18 +195,236 @@ __device__ int checkerboardRow(int x, int threadY)
 	return threadY * 2 + ((x ^ static_cast<int>(dFrameInfo.FrameNumber)) & 1);
 }
 
+constexpr float kRayleighScaleHeight = 4000.0f;
+constexpr float kMieScaleHeight = 4000.0f;
+
+constexpr float3 kBetaRayleigh = {
+	5.8e-6f,
+	13.5e-6f,
+	43.1e-6f
+};
+
+constexpr float kBetaMie = 2.0e-5f;
+constexpr float kMieG = 0.75f;
+
+__device__ float rayleighPhase(float mu)
+{
+	constexpr float inv = 3.0f / (16.0f * 3.14159265f);
+	return inv * (1.0f + mu * mu);
+}
+
+__device__ float miePhase(float mu)
+{
+	const float g = kMieG;
+	const float g2 = g * g;
+
+	const float denom =
+		powf(fmaxf(1.0f + g2 - 2.0f * g * mu, 1e-4f), 1.5f);
+
+	return (1.0f - g2) /
+		(4.0f * 3.14159265f * denom);
+}
+
 __device__ float3 skyColor(float3 rayDir)
 {
-	// Vertical gradient (horizon -> zenith) with a soft glow around the sun.
-	const float h = fminf(fmaxf(rayDir.y, 0.0f), 1.0f);
-	const float3 horizon = make_float3(0.72f, 0.82f, 0.95f);
-	const float3 zenith = make_float3(0.22f, 0.42f, 0.82f);
-	float3 c = lerp(horizon, zenith, powf(h, 0.6f));
-	if (rayDir.y < 0.0f)
-		c = lerp(horizon, make_float3(0.35f, 0.38f, 0.42f), fminf(-rayDir.y * 3.0f, 1.0f));
-	const float sun = fmaxf(dot(rayDir, normalize(g_env.LightDirection)), 0.0f);
-	c += make_float3(1.0f, 0.85f, 0.6f) * (powf(sun, 256.0f) * 1.5f + powf(sun, 8.0f) * 0.15f);
-	return c;
+	constexpr float PI = 3.14159265f;
+
+	const float cameraAltitude = 50.0f;
+
+	rayDir = normalize(rayDir);
+
+	const float3 sunDir = normalize(g_env.LightDirection);
+
+	// ------------------------------------------------
+	// 1. Atmospheric path length
+	// ------------------------------------------------
+
+	const float elevation = fmaxf(rayDir.y, 0.015f);
+
+	const float zenithAngle =
+		acosf(fminf(elevation, 1.0f));
+
+	const float zenithDegrees =
+		zenithAngle * 57.2957795f;
+
+	float airMass =
+		1.0f / (
+			elevation +
+			0.15f * powf(
+				fmaxf(93.885f - zenithDegrees, 0.01f),
+				-1.253f
+			)
+			);
+
+	// ------------------------------------------------
+	// 2. Atmospheric density
+	// ------------------------------------------------
+
+	const float rayleighDensity =
+		expf(-cameraAltitude / kRayleighScaleHeight);
+
+	const float mieDensity =
+		expf(-cameraAltitude / kMieScaleHeight);
+
+	const float rayleighPath =
+		kRayleighScaleHeight * airMass * rayleighDensity;
+
+	const float miePath =
+		kMieScaleHeight * airMass * mieDensity;
+
+	// ------------------------------------------------
+	// 3. Optical depth
+	// ------------------------------------------------
+
+	const float3 tauR =
+		kBetaRayleigh * rayleighPath;
+
+	const float tauM =
+		kBetaMie * miePath;
+
+	const float3 tau =
+		tauR + make_float3(tauM);
+
+	const float3 transmittance = make_float3(
+		expf(-tau.x),
+		expf(-tau.y),
+		expf(-tau.z)
+	);
+
+	// Total fraction of light removed from the ray.
+	const float3 totalScattering =
+		make_float3(1.0f) - transmittance;
+
+	// ------------------------------------------------
+	// 4. Preserve wavelength-dependent scattering
+	// ------------------------------------------------
+
+	// Partition scattering by the contribution of each
+	// scattering mechanism to the total optical depth.
+
+	const float3 rayleighScatter =
+		make_float3(
+			totalScattering.x *
+			tauR.x / fmaxf(tau.x, 1e-6f),
+
+			totalScattering.y *
+			tauR.y / fmaxf(tau.y, 1e-6f),
+
+			totalScattering.z *
+			tauR.z / fmaxf(tau.z, 1e-6f)
+		);
+
+	const float3 mieScatter =
+		make_float3(
+			totalScattering.x *
+			tauM / fmaxf(tau.x, 1e-6f),
+
+			totalScattering.y *
+			tauM / fmaxf(tau.y, 1e-6f),
+
+			totalScattering.z *
+			tauM / fmaxf(tau.z, 1e-6f)
+		);
+
+	// ------------------------------------------------
+	// 5. Scattering phase
+	// ------------------------------------------------
+
+	const float mu = dot(rayDir, sunDir);
+
+	const float phaseR = rayleighPhase(mu);
+	const float phaseM = miePhase(mu);
+
+	// ------------------------------------------------
+	// 6. Sun attenuation
+	// ------------------------------------------------
+
+	const float sunElevation =
+		fmaxf(sunDir.y, 0.02f);
+
+	const float sunAirMass =
+		fminf(1.0f / sunElevation, 20.0f);
+
+	const float3 sunTau =
+		kBetaRayleigh *
+		(kRayleighScaleHeight * sunAirMass) +
+		make_float3(
+			kBetaMie *
+			kMieScaleHeight * sunAirMass
+		);
+
+	const float3 sunTransmittance = make_float3(
+		expf(-sunTau.x),
+		expf(-sunTau.y),
+		expf(-sunTau.z)
+	);
+
+	// ------------------------------------------------
+	// 7. Final sky radiance
+	// ------------------------------------------------
+
+	const float3 rayleigh =
+		rayleighScatter * phaseR * 180.0f;
+
+	const float3 mie =
+		mieScatter * phaseM * 12.0f;
+
+	float3 sky = (rayleigh + mie) * sunTransmittance;
+
+	return sky;
+}
+
+__device__ float smooth01(float a, float b, float v);
+
+__device__ float3 sunDisk(float3 rayDir)
+{
+	const float3 sunDir = normalize(g_env.LightDirection);
+	rayDir = normalize(rayDir);
+
+	const float mu = fminf(fmaxf(dot(rayDir, sunDir), -1.0f), 1.0f);
+	const float angle = acosf(mu);
+
+	constexpr float scale = 0.125f;
+	constexpr float solarRadius = 0.012f * scale;
+
+	// Bright central spot.
+	const float coreU = angle / solarRadius;
+	const float core = expf(-2.5f * coreU * coreU);
+
+	// Pronounced inner glow.
+	constexpr float innerSigma = 0.035f * scale;
+	const float innerU = angle / innerSigma;
+	const float innerGlow = expf(-0.5f * innerU * innerU);
+
+	// Broad atmospheric glow.
+	constexpr float outerSigma = 0.10f * scale;
+	const float outerU = angle / outerSigma;
+	const float outerGlow = expf(-0.5f * outerU * outerU);
+
+	const float intensity =
+		core * 12.0f +
+		innerGlow * 0.65f +
+		outerGlow * 0.12f;
+
+	const float3 solarColor =
+		g_env.LightColor *
+		make_float3(1.0f, 0.98f, 0.94f);
+
+	return solarColor * intensity * 255.0f;
+}
+
+__device__ float3 atmosphereColor(float3 rayDir)
+{
+	rayDir.y = fmaxf(rayDir.y, 0.0f);
+	rayDir = normalize(rayDir);
+
+	const float3 atmosphereDir = normalize(
+		rayDir + make_float3(0.0f, 0.35f, 0.0f)
+	);
+
+	float3 color = skyColor(atmosphereDir);
+
+	return color;
 }
 
 // Shadow of one voxel found in `cascade`, derived only from the voxel (centre, normal, size), never
@@ -239,7 +458,7 @@ __device__ float3 shadeWorld(float3 normal, float3 centerRel, bool inShadow)
 	float3 lightDir = g_env.LightDirection;
 	const float ndotl = fmaxf(dot(normal, lightDir), 0.0f);
 	float3 color = ndotl * (inShadow ? 0.0f : 1.0f) * g_env.LightColor;
-	color += g_env.AmbientColor * lerp(0.45f, 1.0f, dot(normal, make_float3(0.0f, 1.0f, 0.0f)) * 0.5f + 0.5f);
+	color += atmosphereColor(normal) * 0.65f * lerp(0.45f, 1.0f, dot(normal, make_float3(0.0f, 1.0f, 0.0f)) * 0.5f + 0.5f);
 
 	if (!inShadow)
 	{
@@ -358,22 +577,212 @@ __device__ float3 Tonemap(float3 color)
 }
 
 
-// Aerial perspective: exponential height fog, defined in metres (world units / WORLD_SCALE).
-// Density at sea level and its scale height: from the ~500 m lowlands ~50% at 25 km, ~95% at 100 km,
-// thinner over the peaks.
-constexpr float kFogDensityPerMetre = 4.0e-5f;
-constexpr float kFogScaleHeightMetres = 1500.0f;
+constexpr float kFogDensityPerMetre = 3.0e-6f;
+constexpr float kFogScaleHeightMetres = 80000.0f;
+constexpr float kFogScatteringIntensity = 2.5f;
+constexpr float kRayleighStrength = 2.0f;
+constexpr float kMieStrength = 0.85f;
 
-// Fog amount along a ray of `dist` world units from the camera at altitude camY to a point dy higher.
-__device__ float heightFog(double camY, float dy, float dist)
+__device__ float heightFog(
+	double camY,
+	float surfaceY,
+	float dist)
 {
-	const float invScale = (float)(1.0 / Terrain::WORLD_SCALE);
-	const float y0 = fmaxf((float)camY * invScale, -5000.0f);
-	const float k = dy * invScale / kFogScaleHeightMetres;
-	// Mean density along the ray: integral of exp(-y/H) over the segment, divided by its length.
-	const float g = fabsf(k) > 1e-4f ? (1.0f - expf(-k)) / k : 1.0f - 0.5f * k;
-	const float tau = kFogDensityPerMetre * expf(-y0 / kFogScaleHeightMetres) * g * dist * invScale;
-	return 1.0f - expf(-tau);
+	const float worldScale = Terrain::WORLD_SCALE;
+
+	// Convert world coordinates to metres.
+	const float camHeight = (float)camY * worldScale;
+	const float deltaHeight = (surfaceY - (float)camY) * worldScale;
+	const float distance = dist * worldScale;
+
+	const float H = kFogScaleHeightMetres;
+
+	// Density at camera altitude.
+	const float density =
+		kFogDensityPerMetre * expf(-camHeight / H);
+
+	// Average density along the ray, accounting for
+	// exponential atmospheric density variation.
+	const float x = deltaHeight / H;
+
+	float heightIntegral;
+
+	if (fabsf(x) < 1e-3f)
+	{
+		// Numerically stable approximation near horizontal rays.
+		heightIntegral = 1.0f - x * 0.5f + x * x / 6.0f;
+	}
+	else
+	{
+		heightIntegral = -expm1f(-x) / x;
+	}
+
+	const float opticalDepth =
+		density * distance * heightIntegral;
+
+	return 1.0f - expf(-opticalDepth);
+}
+
+__device__ float3 heightFogTransmittance(
+	double camY,
+	float surfaceY,
+	float dist)
+{
+	const float worldScale = Terrain::WORLD_SCALE;
+
+	const float cameraHeight =
+		(float)camY * worldScale;
+
+	const float deltaHeight =
+		(surfaceY - (float)camY) * worldScale;
+
+	const float distance =
+		fmaxf(dist * worldScale, 0.0f);
+
+	if (distance <= 1e-6f)
+		return make_float3(1.0f);
+
+	const float H = kFogScaleHeightMetres;
+
+	const float density =
+		kFogDensityPerMetre *
+		expf(-fmaxf(cameraHeight, 0.0f) / H);
+
+	const float x = deltaHeight / H;
+
+	float heightIntegral;
+
+	if (fabsf(x) < 1e-3f)
+	{
+		heightIntegral =
+			1.0f - x * 0.5f + x * x / 6.0f;
+	}
+	else
+	{
+		heightIntegral =
+			-expm1f(-x) / x;
+	}
+
+	const float opticalDepth =
+		density * distance * heightIntegral;
+
+	const float T = expf(-opticalDepth);
+
+	return make_float3(T);
+}
+
+__device__ float3 atmosphericInScattering(
+	float3 rayDir,
+	double camY,
+	float surfaceY,
+	float dist)
+{
+	constexpr int SAMPLE_COUNT = 24;
+
+	rayDir = normalize(rayDir);
+
+	const float3 sunDir =
+		normalize(g_env.LightDirection);
+
+	const float worldScale = Terrain::WORLD_SCALE;
+
+	const float cameraHeight =
+		(float)camY * worldScale;
+
+	const float deltaHeight =
+		(surfaceY - (float)camY) * worldScale;
+
+	const float distance =
+		fmaxf(dist * worldScale, 0.0f);
+
+	if (distance <= 1e-6f)
+		return make_float3(0.0f);
+
+	const float H = kFogScaleHeightMetres;
+
+	const float stepLength =
+		distance / SAMPLE_COUNT;
+
+	const float betaReference =
+		kBetaRayleigh.y + kBetaMie;
+
+	const float3 betaR =
+		kBetaRayleigh / betaReference;
+
+	const float betaM =
+		kBetaMie / betaReference;
+
+	const float mu =
+		dot(rayDir, sunDir);
+
+	const float phaseR =
+		rayleighPhase(mu);
+
+	const float phaseM =
+		miePhase(mu);
+
+	const float3 rayleighSource =
+		betaR * (phaseR * kRayleighStrength);
+
+	const float3 mieSource =
+		make_float3(betaM * phaseM * kMieStrength);
+
+	const float3 scatteringSource =
+		rayleighSource + mieSource;
+
+	// Approximate direct sunlight air mass.
+	const float sunAirMass =
+		fminf(
+			1.0f / fmaxf(sunDir.y, 0.05f),
+			20.0f
+		);
+
+	float opticalDepth = 0.0f;
+
+	float3 inscattering =
+		make_float3(0.0f);
+
+	for (int i = 0; i < SAMPLE_COUNT; ++i)
+	{
+		const float t =
+			(i + 0.5f) / SAMPLE_COUNT;
+
+		const float altitude =
+			cameraHeight + deltaHeight * t;
+
+		const float density =
+			expf(-fmaxf(altitude, 0.0f) / H);
+
+		const float localExtinction =
+			kFogDensityPerMetre * density;
+
+		const float segmentTau =
+			localExtinction * stepLength;
+
+		// View transmittance at sample midpoint.
+		const float viewT =
+			expf(-(opticalDepth + segmentTau * 0.5f));
+
+		// Approximate sunlight attenuation.
+		const float sunOpticalDepth =
+			localExtinction * H * sunAirMass;
+
+		const float sunT =
+			expf(-sunOpticalDepth);
+
+		const float3 source =
+			scatteringSource *
+			g_env.LightColor *
+			sunT;
+
+		inscattering +=
+			source *
+			(viewT * segmentTau);
+
+		opticalDepth += segmentTau;
+	}
+
+	return inscattering * kFogScatteringIntensity;
 }
 
 // Debug views (SetDebugView): shaded, LOD tint, step heatmaps, normals.
@@ -680,15 +1089,50 @@ __global__ void screenDispatchCascades(float3 camera_fwd, float3 camera_up, floa
 		float3 albedo = voxelAlbedo(ix, iy, iz, vs, voxelNormal, dist);
 		if (g_debugView == DEBUG_LOD)
 			albedo = lodTint(hitLod + hitCascade);
-		float3 color = shadeWorld(voxelNormal, voxelCenter, inShadow) * albedo * 1.4f;
-		color = Tonemap(color);
-		const float fog = heightFog(camWorld.y, voxelCenter.y, dist);
-		color = lerp(color, skyColor(voxelCenter * (1.0f / fmaxf(dist, 1e-6f))), fog);
-		setPixelColor(screen_texture, screen_width, screen_height, x, y, make_float3(color.x, color.y, color.z));
+		float3 color = shadeWorld(voxelNormal, voxelCenter, inShadow) * albedo;
+		float3 voxelPos = voxelCenter;
+		voxelPos.x += camWorld.x;
+		voxelPos.y += camWorld.y;
+		voxelPos.z += camWorld.z;
+
+
+		const float3 transmittance =
+			heightFogTransmittance(
+				camWorld.y,
+				voxelPos.y,
+				dist
+			);
+
+		const float3 inScattering =
+			atmosphericInScattering(
+				ray_dir,
+				camWorld.y,
+				voxelPos.y,
+				dist
+			);
+
+
+		float3 t;
+
+		float3 finalColor = color * transmittance + inScattering;
+
+		float3 sky = skyColor(ray_dir) + sunDisk(ray_dir);
+
+		float mix = heightFog(camWorld.y, voxelPos.y, dist * 0.5f);
+		mix = powf(mix, 5.0f);
+
+		t.x = lerp(finalColor.x, sky.x, mix);
+		t.y = lerp(finalColor.y, sky.y, mix);
+		t.z = lerp(finalColor.z, sky.z, mix);
+
+		finalColor = t;
+
+		setPixelColor(screen_texture, screen_width, screen_height, x, y, finalColor);
 	}
 	else
 	{
-		setPixelColor(screen_texture, screen_width, screen_height, x, y, skyColor(ray_dir));
+		float3 color = skyColor(ray_dir) + sunDisk(ray_dir);
+		setPixelColor(screen_texture, screen_width, screen_height, x, y, color);
 	}
 }
 

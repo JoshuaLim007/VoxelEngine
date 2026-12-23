@@ -42,6 +42,7 @@ bool Renderer::Init(int width, int height, float scale)
     if (!context || SDL_GL_MakeCurrent(window, context) != 0)
         return false;
     SDL_GL_SetSwapInterval(0);   // no vsync: present as fast as frames are produced
+    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 0);
 
     // The frame texture, filled on the GPU by the callbacks and drawn as one screen-filling quad.
     texWidth = width;

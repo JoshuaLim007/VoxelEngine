@@ -11,6 +11,7 @@
     </ProjectConfiguration>
   </ItemGroup>
   <ItemGroup>
+    <CudaCompile Include="BloomPassOptical.cu" />
     <CudaCompile Include="ChunkStreamingManager.cu" />
     <CudaCompile Include="cuda_noise.cu" />
     <CudaCompile Include="VolumeRaytracer.cu" />
@@ -19,6 +20,7 @@
     <CudaCompile Include="VoxelWorldBuilder.cu" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="BloomPassOptical.cuh" />
     <ClInclude Include="ChunkStreamingManager.cuh" />
     <ClInclude Include="TerrainGenerator.h" />
     <ClInclude Include="cuda_noise.cuh" />

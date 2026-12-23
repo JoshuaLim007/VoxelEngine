@@ -6,14 +6,17 @@
 #include <string>
 #include <vector>
 #include <cuda_runtime.h>
+#include "cufft.h"
 
 namespace GPUDDA
 {
 	namespace Graphics
 	{
-		// One full-screen pass over BGRA8888 pixels. Reads `src`, writes `dst` (never the same buffer).
+		// One full-screen pass over BGRA16u pixels. Reads `src`, writes `dst` (never the same buffer).
 		class PostProcessPass
 		{
+			friend class PostProcessor;
+			virtual int get_priority() const { return 0; } // Lower priority runs first.
 		public:
 			virtual ~PostProcessPass() = default;
 			virtual const char* Name() const = 0;
@@ -24,8 +27,18 @@ namespace GPUDDA
 		// Screen-space FXAA (luma edge detection + sub-pixel blend + edge-direction search).
 		class FXAAPass : public PostProcessPass
 		{
+			//run after tone mapping, so that FXAA can operate on the final color values instead of the HDR values
+			int get_priority() const override { return 100001; }
 		public:
 			const char* Name() const override { return "FXAA"; }
+			void Apply(const void* src, void* dst, uint32_t width, uint32_t height, cudaStream_t stream) override;
+		};
+
+		class ToneMappingPass : public PostProcessPass
+		{
+			int get_priority() const override { return 100000; }
+		public:
+			const char* Name() const override { return "ToneMapping"; }
 			void Apply(const void* src, void* dst, uint32_t width, uint32_t height, cudaStream_t stream) override;
 		};
 
@@ -51,7 +64,7 @@ namespace GPUDDA
 			size_t m_bytes = 0;
 		};
 
-		// Writes a BGRA8888 image into an RGBA8 surface (e.g. a CUDA-mapped OpenGL texture).
+		// Writes a BGRA16u image into an RGBA8 surface (e.g. a CUDA-mapped OpenGL texture).
 		void PresentToSurface(const void* bgra, cudaSurfaceObject_t surface, uint32_t width, uint32_t height,
 			cudaStream_t stream = 0);
 	}

@@ -22,13 +22,31 @@
 		exit(EXIT_FAILURE); \
 	} \
 }
-
 namespace GPUDDA
 {
 	namespace Graphics
 	{
-		struct BGRA8888 {
-			uint8_t b, g, r, a;
+		struct BGRA16u {
+			uint16_t b, g, r, a;
+			__device__ __host__ float3 to_float3() const {
+				return float3{
+					(float)r * (HDR_MAX / 65535.0f),
+					(float)g * (HDR_MAX / 65535.0f),
+					(float)b * (HDR_MAX / 65535.0f)
+				};
+			}
+			static constexpr int CHANNEL_COUNT = 4;
+			static constexpr int HDR_BITS = 8;
+			static constexpr float HDR_MAX = 1 << HDR_BITS;
+			static constexpr int SDR_LEVELS = (1 << (sizeof(uint16_t) * 8)) / HDR_MAX;
+
+			__device__ __host__ static float to_float(uint16_t v) {
+				return (float)v * (HDR_MAX / 65535.0f);
+			}
+			__device__ __host__ static uint16_t from_float(float v) {
+				v = fminf(fmaxf(v, 0.0f), HDR_MAX);
+				return (uint16_t)roundf(v * (65535.0f / HDR_MAX));
+			}
 		};
 
 		struct Environment {

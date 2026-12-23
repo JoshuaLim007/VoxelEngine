@@ -8,10 +8,89 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <set>
+#include <vector>
+
+namespace {
+    class RollingMedian {
+    private:
+        size_t k;
+        std::multiset<double> low;
+        std::multiset<double> high;
+        std::deque<double> history;
+
+        void rebalance() {
+            if (low.size() > high.size() + 1) {
+                high.insert(*low.rbegin());
+                low.erase(std::prev(low.end()));
+            }
+            else if (high.size() > low.size()) {
+                low.insert(*high.begin());
+                high.erase(high.begin());
+            }
+        }
+
+    public:
+        explicit RollingMedian(size_t window_size) : k(window_size) {}
+
+        void add(double val) {
+            if (history.size() == k) {
+                remove(history.front());
+                history.pop_front();
+            }
+
+            history.push_back(val);
+
+            if (low.empty() || val <= *low.rbegin())
+                low.insert(val);
+            else
+                high.insert(val);
+
+            rebalance();
+        }
+
+        void remove(double val) {
+            auto it = low.find(val);
+
+            if (it != low.end()) {
+                low.erase(it);
+            }
+            else {
+                auto it2 = high.find(val);
+                if (it2 != high.end())
+                    high.erase(it2);
+            }
+
+            rebalance();
+        }
+
+        double getMedian() const {
+            if (low.empty()) return 0.0;
+
+            if (low.size() > high.size())
+                return *low.rbegin();
+
+            return (*low.rbegin() + *high.begin()) / 2.0;
+        }
+
+        size_t size() const {
+            return history.size();
+        }
+
+        template<typename F>
+        void forEach(F&& fn) const {
+            for (double val : history)
+                fn(val);
+        }
+    };
+}
 
 namespace GPUDDA {
 
 class FrameProfiler {
+    static constexpr size_t stutter_history_buffer_size_ = 100;
+	RollingMedian timing_median_{ stutter_history_buffer_size_ };
+
 public:
     static constexpr int kMaxNames = 64;
     static constexpr int kMaxSamples = 16384;
@@ -36,7 +115,6 @@ public:
 
     void SetEnabled(bool on) { enabled_ = on; }
     bool Enabled() const { return enabled_; }
-    void SetStutterMs(double ms) { stutterUs_ = ms * 1000.0; }
     void SetPath(const char* path) {
         if (!path) return;
         std::snprintf(path_, sizeof(path_), "%s", path);
@@ -71,7 +149,26 @@ public:
         const double now = NowUs();
         const double dur = now - frameStartUs_;
         Add("frame", frame_, frameStartUs_, static_cast<float>(dur), 0, false);
-        if (dur >= stutterUs_) KeepStutter(frame_, dur);
+
+        auto median = timing_median_.getMedian();
+        std::vector<double> deviations;
+        deviations.reserve(timing_median_.size());
+        timing_median_.forEach([&](double t) {
+            deviations.push_back(std::abs(t - median));
+        });
+        std::sort(deviations.begin(), deviations.end());
+        double mad = 0.0;
+        if (!deviations.empty()) {
+            size_t n = deviations.size();
+            mad = n % 2
+                ? deviations[n / 2]
+                : (deviations[n / 2 - 1] + deviations[n / 2]) / 2.0;
+        }
+        double score = (dur - median) / (1.4826 * mad + 1e-6);
+        bool stutter = score > 3.0;
+        timing_median_.add(dur);
+
+        if (stutter) KeepStutter(frame_, dur);
         frameOpen_ = false;
     }
 
@@ -213,8 +310,8 @@ public:
             while (j > 0 && acc[j - 1].maxUs < v.maxUs) { acc[j] = acc[j - 1]; --j; }
             acc[j] = v;
         }
-        std::printf("[Timeline] %u scopes, %u dropped, %d stutter frames (>%g ms)\n",
-            n, dropped_, stutterN_, stutterUs_ / 1000.0);
+        std::printf("[Timeline] %u scopes, %u dropped, %d stutter frames\n",
+            n, dropped_, stutterN_);
         std::printf("[Timeline] %-24s %7s %8s %8s\n", "scope", "n", "avg ms", "max ms");
         for (int i = 0; i < accN; ++i) {
             const double avg = acc[i].n ? acc[i].sumUs / acc[i].n / 1000.0 : 0;
@@ -293,7 +390,6 @@ private:
     bool dumpOnExit_ = false;
     bool haveEpoch_ = false;
     std::chrono::steady_clock::time_point epoch_{};
-    double stutterUs_ = 12000.0;
     double frameStartUs_ = 0;
     uint64_t frame_ = 0;
     uint32_t dropped_ = 0;

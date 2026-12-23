@@ -24,6 +24,9 @@
     <CudaCompile Include="ChunkStreamingManager.cu">
       <Filter>Source Files</Filter>
     </CudaCompile>
+    <CudaCompile Include="BloomPassOptical.cu">
+      <Filter>Source Files</Filter>
+    </CudaCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="VolumeRaytracer.cuh">
@@ -54,6 +57,9 @@
       <Filter>Source Files</Filter>
     </ClInclude>
     <ClInclude Include="TerrainGenerator.h">
+      <Filter>Source Files</Filter>
+    </ClInclude>
+    <ClInclude Include="BloomPassOptical.cuh">
       <Filter>Source Files</Filter>
     </ClInclude>
   </ItemGroup>

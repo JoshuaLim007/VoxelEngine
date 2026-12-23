@@ -118,7 +118,7 @@ constexpr int    COVERED_LOD             = 3;
 
 // Background worker threads for chunk generation (they run below normal priority; the count is
 // also limited to the hardware threads minus four, which are left to the render and DF threads).
-constexpr uint32_t MAX_WORKER_THREADS    = 12;
+constexpr uint32_t MAX_WORKER_THREADS    = 4;
 
 // Wall-clock budget of chunk integration per frame (at least one chunk is always integrated).
 constexpr double INTEGRATE_BUDGET_MS     = 3.0;
