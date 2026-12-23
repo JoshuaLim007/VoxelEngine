@@ -133,6 +133,9 @@ namespace GPUDDA
                 uint32_t height,
                 cudaStream_t stream) override;
 
+            void SetFusedTonemap(bool enabled) override { m_tonemapOutput = enabled; }
+            bool CanFuseTonemap() const override { return m_settings.method == BloomMethod::Standard; }
+
         private:
             void EnsureResources(
                 uint32_t width,
@@ -178,6 +181,7 @@ namespace GPUDDA
             uint32_t m_inputHeight = 0;
 
             bool m_resourcesValid = false;
+            bool m_tonemapOutput = false;
 
             // ----------------------------------------------------
             // Standard bloom pyramid

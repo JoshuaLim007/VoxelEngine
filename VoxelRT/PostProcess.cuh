@@ -22,7 +22,13 @@ namespace GPUDDA
 			virtual const char* Name() const = 0;
 			virtual void Apply(const void* src, void* dst, uint32_t width, uint32_t height, cudaStream_t stream) = 0;
 			bool enabled = true;
+			// Bloom can write the tone-mapped image directly, which removes one full-frame rewrite.
+			virtual void SetFusedTonemap(bool) {}
+			virtual bool CanFuseTonemap() const { return false; }
 		};
+
+		// Same AgX curve as ToneMappingPass, including the exposure scale applied before it.
+		__device__ float3 TonemapAgX(float3 hdr);
 
 		// Screen-space FXAA (luma edge detection + sub-pixel blend + edge-direction search).
 		class FXAAPass : public PostProcessPass

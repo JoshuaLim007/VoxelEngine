@@ -3,15 +3,12 @@
 ## Objective
 Reduce frame time toward 3 ms while keeping the current image quality.
 
-## What changed
-- `VoxelRT/Renderer.cu` includes `VolumeRaytracer.cu`, and `VoxelRT.vcxproj` excludes the separate compile, so the cascade tracer can be inlined into `screenDispatchCascades`.
-- The outer DDA loop builds the tiled Morton index from hoisted tile counts.
-- Super-chunk face distance uses the physical cell's low 3 bits instead of decoding the Morton code.
+## Latest change
+Bloom composite now applies the same AgX tone map that used to be a separate full-frame pass. The tone-map kernel is skipped while standard bloom and tone mapping are both enabled.
 
 ## Measurements
-Baseline at the start of this pass: close 3.58 ms, far 4.82 ms, near 4.98 ms, flight 5.92 ms.
-After the change: close 2.75 ms, far 4.26-4.45 ms, near 4.02 ms, flight 5.23-5.56 ms.
-Close-up capture is bit-identical to the baseline. Far and near differ by at most 3.
+Fusion-only run: close 2.75 ms, far 4.33 ms, near 4.04 ms, flight 5.00 ms.
+Close-up capture is bit-identical to the previous image. Far capture differs by at most 4.
 
 ## Remaining
-Far, near, and flight are still above 3 ms. The far trace kernel is issue-bound at about 2.8 ms, and post-processing is about 1.1 ms, mostly the ten Gaussian blur passes. Cascade DMA mirrors still keep two full pinned copies of each grid.
+Far, near, and flight are still above 3 ms. Bloom still writes a scratch buffer for every separable blur. Present still converts the BGRA16 frame into the OpenGL RGBA8 texture. Streaming still snapshots dirty grids into pinned DMA buffers before the upload.

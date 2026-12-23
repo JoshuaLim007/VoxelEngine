@@ -1,6 +1,7 @@
 #include "PostProcess.cuh"
 #include "Renderer.cuh"
 #include "helper_math.h"
+#include <cstring>
 
 using namespace GPUDDA;
 using namespace GPUDDA::Graphics;
@@ -243,6 +244,7 @@ void GPUDDA::Graphics::ConvertToRgba8(const void* bgra, void* rgba8, uint32_t wi
 	convertRgba8Kernel<<<grid, block, 0, stream>>>(
 		static_cast<const BGRA16u*>(bgra), static_cast<uchar4*>(rgba8), (int)width, (int)height);
 }
+
 
 namespace {
 
@@ -552,6 +554,12 @@ namespace {
 
 }
 
+__device__ float3 GPUDDA::Graphics::TonemapAgX(float3 hdr)
+{
+	hdr *= exp2f(-1.5f);
+	return AgX(hdr);
+}
+
 void FXAAPass::Apply(const void* src, void* dst, uint32_t width, uint32_t height, cudaStream_t stream)
 {
 	const dim3 block(16, 16, 1);
@@ -606,8 +614,23 @@ void PostProcessor::Resize(uint32_t width, uint32_t height)
 const void* PostProcessor::Run(const void* input, uint32_t width, uint32_t height, cudaStream_t stream,
 	void* output)
 {
+	bool bloomOn = false;
+	bool tonemapOn = false;
+	for (auto& p : m_passes)
+	{
+		if (!p->enabled) continue;
+		if (p->CanFuseTonemap()) bloomOn = true;
+		if (std::strcmp(p->Name(), "ToneMapping") == 0) tonemapOn = true;
+	}
+	const bool fuseTonemap = bloomOn && tonemapOn;
+
 	int enabledCount = 0;
-	for (auto& p : m_passes) if (p->enabled) ++enabledCount;
+	for (auto& p : m_passes)
+	{
+		if (!p->enabled) continue;
+		if (fuseTonemap && std::strcmp(p->Name(), "ToneMapping") == 0) continue;
+		++enabledCount;
+	}
 	if (enabledCount == 0)
 	{
 		if (output && output != input)
@@ -626,6 +649,8 @@ const void* PostProcessor::Run(const void* input, uint32_t width, uint32_t heigh
 	for (auto& p : m_passes)
 	{
 		if (!p->enabled) continue;
+		if (fuseTonemap && std::strcmp(p->Name(), "ToneMapping") == 0) continue;
+		if (std::strcmp(p->Name(), "Bloom") == 0) p->SetFusedTonemap(fuseTonemap);
 		--remaining;
 		void* dst = (remaining == 0 && output) ? output : m_buffers[next];
 		p->Apply(cur, dst, width, height, stream);

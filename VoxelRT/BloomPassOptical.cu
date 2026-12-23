@@ -519,7 +519,8 @@ namespace
         float intensity,
         float3 globalTint,
         float dirtIntensity,
-        float3 dirtTint)
+        float3 dirtTint,
+        bool tonemapOutput)
     {
         const int x =
             blockIdx.x * blockDim.x + threadIdx.x;
@@ -578,6 +579,15 @@ namespace
             original.x + bloom.x * intensity,
             original.y + bloom.y * intensity,
             original.z + bloom.z * intensity);
+
+        // Match the separate tone-map pass: quantize the bloom result first, then apply AgX.
+        if (tonemapOutput)
+        {
+            const BGRA16u hdr = EncodePixel(outColor, packedAlpha(packed));
+            const float3 mapped = TonemapAgX(hdr.to_float3());
+            storePacked(dst, index, EncodePixel(mapped, hdr.a));
+            return;
+        }
 
         storePacked(dst, index, EncodePixel(outColor, packedAlpha(packed)));
     }
@@ -1689,7 +1699,8 @@ void BloomPass::ApplyStandard(
         fmaxf(m_settings.intensity, 0.0f),
         globalTint,
         fmaxf(m_settings.dirtMaskIntensity, 0.0f),
-        dirtTint);
+        dirtTint,
+        m_tonemapOutput);
 
     CUDA_CHECK(cudaPeekAtLastError());
 }
