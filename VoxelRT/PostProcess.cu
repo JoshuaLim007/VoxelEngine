@@ -12,12 +12,49 @@ namespace
 	constexpr float kSubpixelQuality  = 0.75f;
 	constexpr int   kSearchSteps      = 12;
 
+	// BGRA16u is 8 bytes. Loading it as four uint16s strides 8 bytes per thread and
+	// delivers 8 useful bytes per 32-byte sector. A uint2 load/store is fully coalesced.
+	__device__ __forceinline__ uint2 packPixel(BGRA16u c)
+	{
+		uint2 v;
+		v.x = static_cast<uint32_t>(c.b) | (static_cast<uint32_t>(c.g) << 16);
+		v.y = static_cast<uint32_t>(c.r) | (static_cast<uint32_t>(c.a) << 16);
+		return v;
+	}
+
+	__device__ __forceinline__ BGRA16u unpackPixel(uint2 v)
+	{
+		BGRA16u c;
+		c.b = static_cast<uint16_t>(v.x);
+		c.g = static_cast<uint16_t>(v.x >> 16);
+		c.r = static_cast<uint16_t>(v.y);
+		c.a = static_cast<uint16_t>(v.y >> 16);
+		return c;
+	}
+
+	__device__ __forceinline__ uint2 loadPacked(const BGRA16u* p, int i)
+	{
+		return __ldg(reinterpret_cast<const uint2*>(p) + i);
+	}
+
+	__device__ __forceinline__ void storePacked(BGRA16u* p, int i, BGRA16u c)
+	{
+		reinterpret_cast<uint2*>(p)[i] = packPixel(c);
+	}
+
+	__device__ __forceinline__ float3 packedRGB(uint2 v)
+	{
+		return make_float3(
+			BGRA16u::to_float(static_cast<uint16_t>(v.y)),
+			BGRA16u::to_float(static_cast<uint16_t>(v.x >> 16)),
+			BGRA16u::to_float(static_cast<uint16_t>(v.x)));
+	}
+
 	__device__ __forceinline__ float3 loadRGB(const BGRA16u* p, int w, int h, int x, int y)
 	{
 		x = min(max(x, 0), w - 1);
 		y = min(max(y, 0), h - 1);
-		const BGRA16u c = p[y * w + x];
-		return c.to_float3();
+		return packedRGB(loadPacked(p, y * w + x));
 	}
 
 	__device__ __forceinline__ float luma(float3 c)
@@ -40,17 +77,39 @@ namespace
 		return lerp(a, b, ty);
 	}
 
-	__global__ void fxaaKernel(const BGRA16u* src, BGRA16u* dst, int w, int h)
+	constexpr int kFxaaBlock = 16;
+	constexpr int kFxaaTile = kFxaaBlock + 2;
+
+	__global__ void fxaaKernel(const BGRA16u* __restrict__ src, BGRA16u* __restrict__ dst, int w, int h)
 	{
 		const int x = blockIdx.x * blockDim.x + threadIdx.x;
 		const int y = blockIdx.y * blockDim.y + threadIdx.y;
+
+		__shared__ uint2 tile[kFxaaTile][kFxaaTile];
+		const int lx = static_cast<int>(threadIdx.x);
+		const int ly = static_cast<int>(threadIdx.y);
+		for (int i = ly * kFxaaBlock + lx; i < kFxaaTile * kFxaaTile; i += kFxaaBlock * kFxaaBlock)
+		{
+			const int tx = i % kFxaaTile;
+			const int ty = i / kFxaaTile;
+			int gx = blockIdx.x * kFxaaBlock + tx - 1;
+			int gy = blockIdx.y * kFxaaBlock + ty - 1;
+			gx = min(max(gx, 0), w - 1);
+			gy = min(max(gy, 0), h - 1);
+			tile[ty][tx] = loadPacked(src, gy * w + gx);
+		}
+		__syncthreads();
+
 		if (x >= w || y >= h) return;
 
-		const float lM = lumaAt(src, w, h, x, y);
-		const float lN = lumaAt(src, w, h, x, y - 1);
-		const float lS = lumaAt(src, w, h, x, y + 1);
-		const float lW = lumaAt(src, w, h, x - 1, y);
-		const float lE = lumaAt(src, w, h, x + 1, y);
+		const int cx = lx + 1;
+		const int cy = ly + 1;
+		const uint2 packedM = tile[cy][cx];
+		const float lM = luma(packedRGB(packedM));
+		const float lN = luma(packedRGB(tile[cy - 1][cx]));
+		const float lS = luma(packedRGB(tile[cy + 1][cx]));
+		const float lW = luma(packedRGB(tile[cy][cx - 1]));
+		const float lE = luma(packedRGB(tile[cy][cx + 1]));
 
 		const float lMax = fmaxf(lM, fmaxf(fmaxf(lN, lS), fmaxf(lW, lE)));
 		const float lMin = fminf(lM, fminf(fminf(lN, lS), fminf(lW, lE)));
@@ -58,14 +117,14 @@ namespace
 
 		if (range < fmaxf(kEdgeThresholdMin, lMax * kEdgeThreshold))
 		{
-			dst[y * w + x] = src[y * w + x];
+			storePacked(dst, y * w + x, unpackPixel(packedM));
 			return;
 		}
 
-		const float lNW = lumaAt(src, w, h, x - 1, y - 1);
-		const float lNE = lumaAt(src, w, h, x + 1, y - 1);
-		const float lSW = lumaAt(src, w, h, x - 1, y + 1);
-		const float lSE = lumaAt(src, w, h, x + 1, y + 1);
+		const float lNW = luma(packedRGB(tile[cy - 1][cx - 1]));
+		const float lNE = luma(packedRGB(tile[cy - 1][cx + 1]));
+		const float lSW = luma(packedRGB(tile[cy + 1][cx - 1]));
+		const float lSE = luma(packedRGB(tile[cy + 1][cx + 1]));
 
 		// Sub-pixel aliasing: how much the centre differs from its neighbourhood average.
 		const float lAvg = (2.0f * (lN + lS + lW + lE) + lNW + lNE + lSW + lSE) * (1.0f / 12.0f);
@@ -127,28 +186,44 @@ namespace
 
 		const float3 c = sampleBilinear(src, w, h, sx, sy);
 		BGRA16u o;
-		const float max_f = static_cast<float>(0xffff / 0xff);
 		o.r = BGRA16u::from_float(c.x);
 		o.g = BGRA16u::from_float(c.y);
 		o.b = BGRA16u::from_float(c.z);
-		o.a = src[y * w + x].a;
-		dst[y * w + x] = o;
+		o.a = unpackPixel(packedM).a;
+		storePacked(dst, y * w + x, o);
 	}
 
 	__device__ float3 linearToSRGB(float3 color);
 
-	__global__ void presentKernel(const BGRA16u* src, cudaSurfaceObject_t dst, int w, int h)
+	__device__ uchar4 toPresentRgba8(const BGRA16u* src, int w, int x, int y)
 	{
-		const int x = blockIdx.x * blockDim.x + threadIdx.x;
-		const int y = blockIdx.y * blockDim.y + threadIdx.y;
-		if (x >= w || y >= h) return;
-		float3 c = loadRGB(src, w, h, x, y);
+		float3 c = packedRGB(loadPacked(src, y * w + x));
 		c.x = clamp(c.x, 0.0f, 1.0f);
 		c.y = clamp(c.y, 0.0f, 1.0f);
 		c.z = clamp(c.z, 0.0f, 1.0f);
 		c = linearToSRGB(c);
-		// Write to the surface as uchar4 (BGRA8 format).
-		surf2Dwrite(make_uchar4(c.x * 255.0f, c.y * 255.0f, c.z * 255.0f, 255), dst, x * (int)sizeof(uchar4), y);
+		return make_uchar4(
+			static_cast<unsigned char>(c.x * 255.0f),
+			static_cast<unsigned char>(c.y * 255.0f),
+			static_cast<unsigned char>(c.z * 255.0f),
+			255);
+	}
+
+	__global__ void presentKernel(const BGRA16u* __restrict__ src, cudaSurfaceObject_t dst, int w, int h)
+	{
+		const int x = blockIdx.x * blockDim.x + threadIdx.x;
+		const int y = blockIdx.y * blockDim.y + threadIdx.y;
+		if (x >= w || y >= h) return;
+		// Write to the surface as uchar4 (RGBA8, matching the GL_RGBA8 present texture).
+		surf2Dwrite(toPresentRgba8(src, w, x, y), dst, x * (int)sizeof(uchar4), y);
+	}
+
+	__global__ void convertRgba8Kernel(const BGRA16u* __restrict__ src, uchar4* __restrict__ dst, int w, int h)
+	{
+		const int x = blockIdx.x * blockDim.x + threadIdx.x;
+		const int y = blockIdx.y * blockDim.y + threadIdx.y;
+		if (x >= w || y >= h) return;
+		dst[y * w + x] = toPresentRgba8(src, w, x, y);
 	}
 }
 
@@ -158,6 +233,15 @@ void GPUDDA::Graphics::PresentToSurface(const void* bgra, cudaSurfaceObject_t su
 	const dim3 block(32, 8, 1);
 	const dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y, 1);
 	presentKernel<<<grid, block, 0, stream>>>(static_cast<const BGRA16u*>(bgra), surface, (int)width, (int)height);
+}
+
+void GPUDDA::Graphics::ConvertToRgba8(const void* bgra, void* rgba8, uint32_t width, uint32_t height,
+	cudaStream_t stream)
+{
+	const dim3 block(32, 8, 1);
+	const dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y, 1);
+	convertRgba8Kernel<<<grid, block, 0, stream>>>(
+		static_cast<const BGRA16u*>(bgra), static_cast<uchar4*>(rgba8), (int)width, (int)height);
 }
 
 namespace {
@@ -382,8 +466,8 @@ namespace {
 	}
 
 	__global__ void toneMappingKernel(
-		const BGRA16u* src,
-		BGRA16u* dst,
+		const BGRA16u* __restrict__ src,
+		BGRA16u* __restrict__ dst,
 		int w,
 		int h)
 	{
@@ -393,7 +477,7 @@ namespace {
 		if (x >= w || y >= h)
 			return;
 
-		const BGRA16u c = src[y * w + x];
+		const BGRA16u c = unpackPixel(loadPacked(src, y * w + x));
 
 		// Linear HDR input.
 		float3 color = c.to_float3();
@@ -463,7 +547,7 @@ namespace {
 		o.b = BGRA16u::from_float(mapped.z);
 		o.a = c.a;
 
-		dst[y * w + x] = o;
+		storePacked(dst, y * w + x, o);
 	}
 
 }
@@ -478,7 +562,7 @@ void FXAAPass::Apply(const void* src, void* dst, uint32_t width, uint32_t height
 
 void ToneMappingPass::Apply(const void* src, void* dst, uint32_t width, uint32_t height, cudaStream_t stream)
 {
-	const dim3 block(16, 16, 1);
+	const dim3 block(32, 8, 1);
 	const dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y, 1);
 	toneMappingKernel<<<grid, block, 0, stream>>>(
 		static_cast<const BGRA16u*>(src), static_cast<BGRA16u*>(dst), (int)width, (int)height);
@@ -519,21 +603,34 @@ void PostProcessor::Resize(uint32_t width, uint32_t height)
 	m_bytes = bytes;
 }
 
-const void* PostProcessor::Run(const void* input, uint32_t width, uint32_t height, cudaStream_t stream)
+const void* PostProcessor::Run(const void* input, uint32_t width, uint32_t height, cudaStream_t stream,
+	void* output)
 {
-	bool any = false;
-	for (auto& p : m_passes) any = any || p->enabled;
-	if (!any) return input;
+	int enabledCount = 0;
+	for (auto& p : m_passes) if (p->enabled) ++enabledCount;
+	if (enabledCount == 0)
+	{
+		if (output && output != input)
+		{
+			CUDA_SAFE_CALL(cudaMemcpyAsync(output, input, (size_t)width * height * sizeof(BGRA16u),
+				cudaMemcpyDeviceToDevice, stream));
+			return output;
+		}
+		return input;
+	}
 
 	Resize(width, height);
 	const void* cur = input;
+	int remaining = enabledCount;
 	int next = 0;
 	for (auto& p : m_passes)
 	{
 		if (!p->enabled) continue;
-		p->Apply(cur, m_buffers[next], width, height, stream);
-		cur = m_buffers[next];
-		next ^= 1;
+		--remaining;
+		void* dst = (remaining == 0 && output) ? output : m_buffers[next];
+		p->Apply(cur, dst, width, height, stream);
+		cur = dst;
+		if (dst != output) next ^= 1;
 	}
 	return cur;
 }

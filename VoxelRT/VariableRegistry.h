@@ -40,11 +40,15 @@ public:
             name,
             [&deviceVar](const void* value)
             {
-                cudaMemcpyToSymbol(
+                const cudaError_t err = cudaMemcpyToSymbol(
                     deviceVar,
                     value,
                     sizeof(T)
                 );
+                if (err != cudaSuccess)
+                    throw std::runtime_error(
+                        std::string("cudaMemcpyToSymbol failed: ") + cudaGetErrorString(err)
+                    );
             }
         );
 

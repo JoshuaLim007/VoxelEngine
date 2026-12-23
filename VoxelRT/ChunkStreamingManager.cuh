@@ -250,6 +250,7 @@ public:
     CascadeTable BuildCascadeTable(double cam_x, double cam_y, double cam_z) const;
 
     StreamingStats GetStats() const;
+    void NoteStarved(int cascade, uint32_t phys);
 
     // Breakdown of the UpdateCamera/FlushUploads that just ran.  Valid until the next UpdateCamera.
     const StreamFrameProfile& LastFrameProfile() const { return frame_profile_; }
@@ -312,6 +313,13 @@ private:
         uint32_t* pin_lr_bits    = nullptr;
         uint8_t*  pin_sc_lod     = nullptr;
         uint8_t*  pin_sc_dist    = nullptr;
+        // DMA sources. The CPU keeps writing pin_*; UploadGPUState copies the bytes that
+        // will be sent into the free DMA slot so the next frame does not wait for the copy.
+        uint32_t* dma_cell_index[2] = {nullptr, nullptr};
+        uint32_t* dma_lr_bits[2] = {nullptr, nullptr};
+        uint8_t*  dma_sc_lod[2] = {nullptr, nullptr};
+        uint8_t*  dma_sc_dist[2] = {nullptr, nullptr};
+        int32_t*  dma_col_top[2] = {nullptr, nullptr};
         // Column tops (CascadeView::col_top), rebuilt by RebuildColumnTops whenever col_tops_dirty_.
         int32_t*  d_col_top      = nullptr;
         int32_t*  pin_col_top    = nullptr;
@@ -330,7 +338,7 @@ private:
         std::vector<Slot>     slots;      // SC_TOTAL, main thread only
         std::vector<uint8_t>  sc_dirty;
         std::vector<uint32_t> dirty_list;
-        bool gpu_full_dirty = false;   // upload the whole cell grid in one copy (teleport / large slide)
+        bool gpu_full_dirty = false;   // reserved; uploads stay on dirty tiles unless nearly the whole grid changed
         // After a bulk reset the device grid was cleared in place.  Untouched pinned tiles still
         // hold the old chunk, so a merged upload must not include them.
         bool host_grid_stale = false;
@@ -373,6 +381,8 @@ private:
     void IntegrateResult(ChunkBuildResult& result);
     void EvictSlot(Cascade& c, uint32_t phys);
     void EvictSlots(Cascade& c, const uint32_t* phys, uint32_t count);
+    void NoteSlotLoaded(const Cascade& c, const Slot& s);
+    void NoteSlotUnloaded(const Cascade& c, const Slot& s);
     void BulkResetCascade(Cascade& c);
     void UploadGPUState();
     void WaitForPinnedCopies();
@@ -415,7 +425,7 @@ private:
     // field to "no skipping" until a fresh one is published.
     void DFThread();
     void BuildDF(const std::vector<uint8_t>& occ, const std::vector<uint8_t>& loaded,
-                 std::vector<uint8_t>& out);
+                 uint8_t* out);
     void InvalidateDistanceField(Cascade& c);
     void RequestDistanceFieldRebuild(Cascade& c);
 
@@ -446,11 +456,18 @@ private:
 
     bool pinned_copy_pending_ = false;
     cudaEvent_t pinned_copies_done_ = nullptr;   // recorded after the last batch of pinned-buffer copies
+    cudaEvent_t dma_done_[2] = {nullptr, nullptr};
+    bool dma_busy_[2] = {false, false};
+    int  dma_slot_ = 0;
+    bool dma_ready_ = false;   // false: fall back to uploading straight from pin_* and waiting
     // Pinned staging for pool uploads (async, fenced by pinned_copies_done_); one frame's integration
     // budget plus the largest possible chunk.
     static constexpr uint32_t STAGING_WORDS = MAX_INTEGRATE_WORDS_PER_FRAME + BRICKS_PER_SC * (1u + Terrain::BrickDataWords(0));
     uint32_t* pin_staging_ = nullptr;
+    uint32_t* dma_staging_[2] = {nullptr, nullptr};
     uint32_t  staging_used_ = 0;
+    void EnsureDmaSlotFree();
+    void ReleaseDmaSlot();
 
     // ---- Active build tracking + cancellation (worker + main thread) ----
     std::unordered_set<ChunkKey, ChunkKeyHash> building_;
@@ -497,6 +514,13 @@ private:
     std::vector<PendingPinClear> pending_pin_clears_;
     bool     copy_scope_open_ = false;
     uint32_t pressure_events_ = 0;    // chunks refused by the pool since the last check
+    uint32_t stat_loaded_ = 0;
+    uint32_t stat_lod_[5] = {};
+    uint32_t stat_cascade_[MAX_CASCADES] = {};
+    uint32_t stat_data_bricks_ = 0;
+    uint32_t stat_solid_bricks_ = 0;
+    struct StarvedSlot { int cascade; uint32_t phys; };
+    mutable std::vector<StarvedSlot> starved_slots_;
     bool     camera_valid_ = false;
 };
 

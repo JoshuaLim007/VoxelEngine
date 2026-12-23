@@ -71,6 +71,44 @@ namespace
             c.z * 0.0722f;
     }
 
+    __device__ __forceinline__ uint2 loadPacked(const BGRA16u* p, size_t i)
+    {
+        return __ldg(reinterpret_cast<const uint2*>(p) + i);
+    }
+
+    __device__ __forceinline__ float3 packedToFloat3(uint2 v)
+    {
+        BGRA16u c;
+        c.b = static_cast<uint16_t>(v.x);
+        c.g = static_cast<uint16_t>(v.x >> 16);
+        c.r = static_cast<uint16_t>(v.y);
+        c.a = static_cast<uint16_t>(v.y >> 16);
+        return c.to_float3();
+    }
+
+    __device__ __forceinline__ uint16_t packedAlpha(uint2 v)
+    {
+        return static_cast<uint16_t>(v.y >> 16);
+    }
+
+    __device__ __forceinline__ void storePacked(BGRA16u* p, size_t i, BGRA16u c)
+    {
+        uint2 v;
+        v.x = static_cast<uint32_t>(c.b) | (static_cast<uint32_t>(c.g) << 16);
+        v.y = static_cast<uint32_t>(c.r) | (static_cast<uint32_t>(c.a) << 16);
+        reinterpret_cast<uint2*>(p)[i] = v;
+    }
+
+    __device__ __forceinline__ float3 rgb4(float4 v)
+    {
+        return make_float3(v.x, v.y, v.z);
+    }
+
+    __device__ __forceinline__ float4 rgba4(float3 c)
+    {
+        return make_float4(c.x, c.y, c.z, 0.0f);
+    }
+
     // ------------------------------------------------------------
     // HIGHLIGHT PREFILTER
     // ------------------------------------------------------------
@@ -133,6 +171,19 @@ namespace
     // ------------------------------------------------------------
 
     __device__ __forceinline__ float3 LoadFloat3Clamp(
+        const float4* p,
+        int w,
+        int h,
+        int x,
+        int y)
+    {
+        x = min(max(x, 0), w - 1);
+        y = min(max(y, 0), h - 1);
+
+        return rgb4(__ldg(p + static_cast<size_t>(y) * w + x));
+    }
+
+    __device__ __forceinline__ float3 LoadDirtClamp(
         const float3* p,
         int w,
         int h,
@@ -146,7 +197,7 @@ namespace
     }
 
     __device__ __forceinline__ float3 SampleFloat3BilinearClamp(
-        const float3* p,
+        const float4* p,
         int w,
         int h,
         float pixelCenterX,
@@ -172,6 +223,43 @@ namespace
 
         const float3 d = LoadFloat3Clamp(
             p, w, h, x0 + 1, y0 + 1);
+
+        const float3 top = make_float3(
+            a.x + (b.x - a.x) * tx,
+            a.y + (b.y - a.y) * tx,
+            a.z + (b.z - a.z) * tx);
+
+        const float3 bottom = make_float3(
+            c.x + (d.x - c.x) * tx,
+            c.y + (d.y - c.y) * tx,
+            c.z + (d.z - c.z) * tx);
+
+        return make_float3(
+            top.x + (bottom.x - top.x) * ty,
+            top.y + (bottom.y - top.y) * ty,
+            top.z + (bottom.z - top.z) * ty);
+    }
+
+    __device__ __forceinline__ float3 SampleDirtBilinearClamp(
+        const float3* p,
+        int w,
+        int h,
+        float pixelCenterX,
+        float pixelCenterY)
+    {
+        const float fx = pixelCenterX - 0.5f;
+        const float fy = pixelCenterY - 0.5f;
+
+        const int x0 = static_cast<int>(floorf(fx));
+        const int y0 = static_cast<int>(floorf(fy));
+
+        const float tx = fx - x0;
+        const float ty = fy - y0;
+
+        const float3 a = LoadDirtClamp(p, w, h, x0, y0);
+        const float3 b = LoadDirtClamp(p, w, h, x0 + 1, y0);
+        const float3 c = LoadDirtClamp(p, w, h, x0, y0 + 1);
+        const float3 d = LoadDirtClamp(p, w, h, x0 + 1, y0 + 1);
 
         const float3 top = make_float3(
             a.x + (b.x - a.x) * tx,
@@ -255,7 +343,7 @@ namespace
     // from dominating the lower-resolution pyramid.
     __global__ void PrefilterDownsample2Kernel(
         const BGRA16u* src,
-        float3* dst,
+        float4* dst,
         int srcW,
         int srcH,
         int dstW,
@@ -286,7 +374,7 @@ namespace
                     continue;
 
                 const float3 color = Prefilter(
-                    src[static_cast<size_t>(sy) * srcW + sx].to_float3(),
+                    packedToFloat3(loadPacked(src, static_cast<size_t>(sy) * srcW + sx)),
                     threshold,
                     knee,
                     0.0f,
@@ -306,17 +394,17 @@ namespace
 
         dst[static_cast<size_t>(y) * dstW + x] =
             weightSum > 0.0f
-            ? make_float3(
+            ? rgba4(make_float3(
                 sum.x / weightSum,
                 sum.y / weightSum,
-                sum.z / weightSum)
-            : make_float3(0, 0, 0);
+                sum.z / weightSum))
+            : make_float4(0, 0, 0, 0);
     }
 
     // Subsequent pyramid downsampling.
     __global__ void Downsample2Kernel(
-        const float3* src,
-        float3* dst,
+        const float4* src,
+        float4* dst,
         int srcW,
         int srcH,
         int dstW,
@@ -345,7 +433,7 @@ namespace
                     continue;
 
                 const float3 c =
-                    src[static_cast<size_t>(sy) * srcW + sx];
+                    rgb4(__ldg(src + static_cast<size_t>(sy) * srcW + sx));
 
                 sum.x += c.x;
                 sum.y += c.y;
@@ -358,21 +446,23 @@ namespace
         const float inv = count ? 1.0f / count : 0.0f;
 
         dst[static_cast<size_t>(y) * dstW + x] =
-            make_float3(
+            rgba4(make_float3(
                 sum.x * inv,
                 sum.y * inv,
-                sum.z * inv);
+                sum.z * inv));
     }
 
-    // Separable Gaussian blur.
+    // Separable Gaussian blur. Weights are the same expf taps the previous kernel
+    // evaluated per pixel; they are uploaded once per mip and reused.
     __global__ void GaussianBlurKernel(
-        const float3* src,
-        float3* dst,
+        const float4* src,
+        float4* dst,
         int width,
         int height,
-        float sigma,
         int radius,
-        bool horizontal)
+        bool horizontal,
+        const float* weights,
+        float invTotal)
     {
         const int x =
             blockIdx.x * blockDim.x + threadIdx.x;
@@ -383,23 +473,14 @@ namespace
         if (x >= width || y >= height)
             return;
 
-        const float invTwoSigma2 =
-            0.5f / fmaxf(sigma * sigma, 1.0e-5f);
-
         float3 sum = make_float3(0, 0, 0);
-        float total = 0.0f;
 
         for (int k = -radius; k <= radius; ++k)
         {
             const int sx = horizontal ? x + k : x;
             const int sy = horizontal ? y : y + k;
 
-            const float fk = static_cast<float>(k);
-
-            const float weight =
-                expf(-(fk * fk) * invTwoSigma2);
-
-            total += weight;
+            const float weight = weights[k + radius];
 
             const float3 c = LoadFloat3Clamp(
                 src, width, height, sx, sy);
@@ -409,19 +490,16 @@ namespace
             sum.z += c.z * weight;
         }
 
-        const float inv =
-            1.0f / fmaxf(total, 1.0e-6f);
-
         dst[static_cast<size_t>(y) * width + x] =
-            make_float3(
-                sum.x * inv,
-                sum.y * inv,
-                sum.z * inv);
+            rgba4(make_float3(
+                sum.x * invTotal,
+                sum.y * invTotal,
+                sum.z * invTotal));
     }
 
     struct BloomLevelViews
     {
-        const float3* levels[kBloomMipCount];
+        const float4* levels[kBloomMipCount];
         int widths[kBloomMipCount];
         int heights[kBloomMipCount];
         float weights[kBloomMipCount];
@@ -455,8 +533,8 @@ namespace
         const size_t index =
             static_cast<size_t>(y) * width + x;
 
-        const BGRA16u originalPixel = src[index];
-        const float3 original = originalPixel.to_float3();
+        const uint2 packed = loadPacked(src, index);
+        const float3 original = packedToFloat3(packed);
 
         const float u = (static_cast<float>(x) + 0.5f) / width;
         const float v = (static_cast<float>(y) + 0.5f) / height;
@@ -487,7 +565,7 @@ namespace
 
         if (dirtMask && dirtIntensity > 0.0f && dirtW > 0 && dirtH > 0)
         {
-            const float3 dirt = SampleFloat3BilinearClamp(
+            const float3 dirt = SampleDirtBilinearClamp(
                 dirtMask, dirtW, dirtH,
                 u * dirtW, v * dirtH);
 
@@ -501,7 +579,7 @@ namespace
             original.y + bloom.y * intensity,
             original.z + bloom.z * intensity);
 
-        dst[index] = EncodePixel(outColor, originalPixel.a);
+        storePacked(dst, index, EncodePixel(outColor, packedAlpha(packed)));
     }
 
     // ============================================================
@@ -551,7 +629,7 @@ namespace
                     continue;
 
                 const float3 c = Prefilter(
-                    src[static_cast<size_t>(sy) * srcW + sx].to_float3(),
+                    packedToFloat3(loadPacked(src, static_cast<size_t>(sy) * srcW + sx)),
                     threshold,
                     knee,
                     boostMin,
@@ -670,8 +748,8 @@ namespace
         const size_t pixel =
             static_cast<size_t>(y) * width + x;
 
-        const BGRA16u originalPixel = src[pixel];
-        const float3 original = originalPixel.to_float3();
+        const uint2 packed = loadPacked(src, pixel);
+        const float3 original = packedToFloat3(packed);
 
         const float workX =
             (static_cast<float>(x) + 0.5f) / downsample;
@@ -696,7 +774,7 @@ namespace
             const float u = (x + 0.5f) / width;
             const float v = (y + 0.5f) / height;
 
-            const float3 dirt = SampleFloat3BilinearClamp(
+            const float3 dirt = SampleDirtBilinearClamp(
                 dirtMask, dirtW, dirtH,
                 u * dirtW, v * dirtH);
 
@@ -710,7 +788,7 @@ namespace
             original.y + bloom.y * intensity,
             original.z + bloom.z * intensity);
 
-        dst[pixel] = EncodePixel(outColor, originalPixel.a);
+        storePacked(dst, pixel, EncodePixel(outColor, packedAlpha(packed)));
     }
 }
 
@@ -747,6 +825,7 @@ void BloomPass::SetSettings(const BloomSettings& settings)
         m_kernelDirty = true;
 
     m_settings = settings;
+    m_blurWeightsDirty = true;
 }
 
 void BloomPass::SetKernel(
@@ -860,7 +939,14 @@ void BloomPass::ReleaseResources() noexcept
 
         m_levelWidth[i] = 0;
         m_levelHeight[i] = 0;
+
+        if (m_blurWeights[i])
+            cudaFree(m_blurWeights[i]);
+        m_blurWeights[i] = nullptr;
+        m_blurRadius[i] = 0;
+        m_blurInvTotal[i] = 0.0f;
     }
+    m_blurWeightsDirty = true;
 
     if (m_dirtMaskDevice)
         cudaFree(m_dirtMaskDevice);
@@ -974,7 +1060,7 @@ void BloomPass::EnsureStandardResources(
         m_levelHeight[level] = h;
 
         const size_t bytes =
-            static_cast<size_t>(w) * h * sizeof(float3);
+            static_cast<size_t>(w) * h * sizeof(float4);
 
         CUDA_CHECK(cudaMalloc(
             reinterpret_cast<void**>(&m_standard[level]), bytes));
@@ -1412,6 +1498,56 @@ void BloomPass::RebuildKernel(cudaStream_t stream)
     m_kernelDirty = false;
 }
 
+void BloomPass::RebuildBlurWeights(cudaStream_t stream)
+{
+    (void)stream;
+    if (!m_blurWeightsDirty && m_blurWeights[0])
+        return;
+
+    for (int i = 0; i < kBloomMipCount; ++i)
+    {
+        const float sigma = max(
+            m_settings.mips[i].sigma * m_settings.sizeScale,
+            0.15f);
+        const int radius = max(
+            static_cast<int>(ceilf(3.0f * sigma)),
+            1);
+        const int count = radius * 2 + 1;
+
+        if (!m_blurWeights[i] || m_blurRadius[i] != radius)
+        {
+            if (m_blurWeights[i])
+                CUDA_CHECK(cudaFree(m_blurWeights[i]));
+            CUDA_CHECK(cudaMalloc(
+                reinterpret_cast<void**>(&m_blurWeights[i]),
+                static_cast<size_t>(count) * sizeof(float)));
+        }
+
+        std::vector<float> host(static_cast<size_t>(count));
+        const float invTwoSigma2 =
+            0.5f / fmaxf(sigma * sigma, 1.0e-5f);
+        float total = 0.0f;
+        for (int k = -radius; k <= radius; ++k)
+        {
+            const float fk = static_cast<float>(k);
+            const float weight = expf(-(fk * fk) * invTwoSigma2);
+            host[static_cast<size_t>(k + radius)] = weight;
+            total += weight;
+        }
+
+        m_blurRadius[i] = radius;
+        m_blurInvTotal[i] = 1.0f / fmaxf(total, 1.0e-6f);
+        // Tiny and rare: finish the copy before the host buffer leaves scope.
+        CUDA_CHECK(cudaMemcpy(
+            m_blurWeights[i],
+            host.data(),
+            static_cast<size_t>(count) * sizeof(float),
+            cudaMemcpyHostToDevice));
+    }
+
+    m_blurWeightsDirty = false;
+}
+
 // ============================================================
 // STANDARD METHOD
 // ============================================================
@@ -1423,7 +1559,7 @@ void BloomPass::ApplyStandard(
     int height,
     cudaStream_t stream)
 {
-    const dim3 block(16, 16, 1);
+    const dim3 block(32, 8, 1);
 
     // 1. Highlight extraction and initial downsample.
     {
@@ -1476,13 +1612,7 @@ void BloomPass::ApplyStandard(
         const int w = m_levelWidth[i];
         const int h = m_levelHeight[i];
 
-        const float sigma = max(
-            m_settings.mips[i].sigma * m_settings.sizeScale,
-            0.15f);
-
-        const int radius = max(
-            static_cast<int>(ceilf(3.0f * sigma)),
-            1);
+        const int radius = m_blurRadius[i];
 
         const dim3 grid(
             CeilDiv(w, block.x),
@@ -1494,9 +1624,10 @@ void BloomPass::ApplyStandard(
             m_standardScratch[i],
             w,
             h,
-            sigma,
             radius,
-            true);
+            true,
+            m_blurWeights[i],
+            m_blurInvTotal[i]);
 
         CUDA_CHECK(cudaPeekAtLastError());
 
@@ -1505,9 +1636,10 @@ void BloomPass::ApplyStandard(
             m_standard[i],
             w,
             h,
-            sigma,
             radius,
-            false);
+            false,
+            m_blurWeights[i],
+            m_blurInvTotal[i]);
 
         CUDA_CHECK(cudaPeekAtLastError());
     }
@@ -1586,7 +1718,7 @@ void BloomPass::ApplyConvolution(
         3 * m_fftPixels * sizeof(float),
         stream));
 
-    const dim3 block(16, 16, 1);
+    const dim3 block(32, 8, 1);
 
     const dim3 extractGrid(
         CeilDiv(m_workWidth, block.x),
@@ -1706,6 +1838,8 @@ void BloomPass::Apply(
     }
 
     EnsureResources(width, height, stream);
+    if (m_settings.method == BloomMethod::Standard)
+        RebuildBlurWeights(stream);
 
     const auto* source =
         static_cast<const BGRA16u*>(src);

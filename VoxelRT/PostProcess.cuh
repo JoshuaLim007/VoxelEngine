@@ -53,8 +53,11 @@ namespace GPUDDA
 			PostProcessPass* FindPass(const std::string& name);
 
 			// Runs all enabled passes. Returns a device pointer to the final image: `input` when no
-			// pass is enabled, otherwise an internal buffer valid until the next Run/Resize.
-			const void* Run(const void* input, uint32_t width, uint32_t height, cudaStream_t stream = 0);
+			// pass is enabled and `output` is null, otherwise `output` (if given) or an internal
+			// buffer valid until the next Run/Resize. When `output` is set the last enabled pass
+			// writes it directly, so the caller does not need a follow-up device copy.
+			const void* Run(const void* input, uint32_t width, uint32_t height, cudaStream_t stream = 0,
+				void* output = nullptr);
 
 		private:
 			void Resize(uint32_t width, uint32_t height);
@@ -66,6 +69,11 @@ namespace GPUDDA
 
 		// Writes a BGRA16u image into an RGBA8 surface (e.g. a CUDA-mapped OpenGL texture).
 		void PresentToSurface(const void* bgra, cudaSurfaceObject_t surface, uint32_t width, uint32_t height,
+			cudaStream_t stream = 0);
+
+		// Same clamp + linear-to-sRGB conversion as PresentToSurface, written to a linear
+		// RGBA8 device buffer (width * height * 4 bytes) that the host can read back.
+		void ConvertToRgba8(const void* bgra, void* rgba8, uint32_t width, uint32_t height,
 			cudaStream_t stream = 0);
 	}
 }

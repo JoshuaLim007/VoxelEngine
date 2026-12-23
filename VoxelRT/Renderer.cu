@@ -71,6 +71,17 @@ __device__ float3 getRayDirection(float3 fwd, float3 up, float3 right, uint2 scr
 	return ray_dir;
 }
 
+__device__ float3 getRayDirectionScaled(float3 fwd, float3 up, float3 right, float3 uv, float scale_x, float scale_y)
+{
+	uv.x = uv.x * 2 - 1;
+	uv.y = uv.y * 2 - 1;
+	float3 ray_dir{};
+	ray_dir.x = fwd.x + uv.x * scale_x * right.x + uv.y * scale_y * up.x;
+	ray_dir.y = fwd.y + uv.x * scale_x * right.y + uv.y * scale_y * up.y;
+	ray_dir.z = fwd.z + uv.x * scale_x * right.z + uv.y * scale_y * up.z;
+	return normalize(ray_dir);
+}
+
 __device__ void getRayDirectionOrtho(float3 fwd, float3 up, float3 right, float2 uv, float2 screen_size, float3 origin,
 	float3& out_rayDir, float3& out_rayOrigin)
 {
@@ -94,10 +105,12 @@ __device__ void setPixelColor(void* screen_texture, uint32_t screen_width, uint3
 	uint16_t g = GPUDDA::Graphics::BGRA16u::from_float(color.y);// static_cast<uint16_t>(fminf(fmaxf(color.y * 255.0f, 0.0f), 65535.0f));
 	uint16_t b = GPUDDA::Graphics::BGRA16u::from_float(color.z);// static_cast<uint16_t>(fminf(fmaxf(color.z * 255.0f, 0.0f), 65535.0f));
 
-	pixel->r = r;
-	pixel->g = g;
-	pixel->b = b;
-	pixel->a = GPUDDA::Graphics::BGRA16u::from_float(1.0f);
+	// One 8-byte store. The previous four uint16 stores split each pixel across
+	// two sectors and cost extra memory traffic on every traced pixel.
+	uint2 packed;
+	packed.x = static_cast<uint32_t>(b) | (static_cast<uint32_t>(g) << 16);
+	packed.y = static_cast<uint32_t>(r) | (static_cast<uint32_t>(GPUDDA::Graphics::BGRA16u::from_float(1.0f)) << 16);
+	reinterpret_cast<uint2*>(pixel)[0] = packed;
 }
 
 __device__ float3 calculateColor(float3 camPos, float3 normal, float3 position, VoxelBuffer3D* chunks,
@@ -977,14 +990,26 @@ __global__ void screenDispatchCascades(float3 camera_fwd, float3 camera_up, floa
 
 	y = checkerboardRow(x, y);
 
+	// Same tanf as getRayDirection, evaluated once per block instead of once per pixel.
+	__shared__ float sScaleX;
+	__shared__ float sScaleY;
+	if (threadIdx.x == 0 && threadIdx.y == 0)
+	{
+		const float aspectRatio = (float)dFrameInfo.Resolution.x / (float)dFrameInfo.Resolution.y;
+		const float fov = dFrameInfo.Fov * 3.1415f / 180.0f;
+		sScaleX = tanf(fov / 2.0f) * aspectRatio;
+		sScaleY = tanf(fov / 2.0f);
+	}
+	__syncthreads();
+
 	if (x >= dFrameInfo.Resolution.x || y >= dFrameInfo.Resolution.y) return;
 
 	const int screen_width  = dFrameInfo.Resolution.x;
 	const int screen_height = dFrameInfo.Resolution.y;
 	float2 uv = make_float2((x + 0.5f) / (float)screen_width, (y + 0.5f) / (float)screen_height);
 
-	const float3 ray_dir = getRayDirection(camera_fwd, camera_up, camera_right,
-		make_uint2(screen_width, screen_height), make_float3(uv.x, uv.y, 0), dFrameInfo.Fov);
+	const float3 ray_dir = getRayDirectionScaled(camera_fwd, camera_up, camera_right,
+		make_float3(uv.x, uv.y, 0), sScaleX, sScaleY);
 
 	int    steps;
 	float3 normal, hitRel;

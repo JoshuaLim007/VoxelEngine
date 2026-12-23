@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
-#include <cstring>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -298,21 +297,20 @@ void HeightRow(double ox, double z, uint32_t count, double voxel, float* out) {
         out[i] = static_cast<float>(kHeightBase + kHeightAmp * (base[i] + MaskFromNoise(mask[i]) * detail[i]));
 }
 
+inline double IslandFall(double y) {
+    const double t = (y - kIslandCenter) / kIslandHalf;
+    return t < 0.0 ? 1.4 * std::pow(-t, 1.2) : 2.6 * t * t;
+}
+
 // > 0 inside a floating island.
 inline double IslandDensity(double field, double y) {
-    const double t = (y - kIslandCenter) / kIslandHalf;
-    const double fall = t < 0.0 ? 1.4 * std::pow(-t, 1.2) : 2.6 * t * t;
-    return field - 0.15 - fall;
+    return field - 0.15 - IslandFall(y);
 }
 
 // Smallest "fall" term of IslandDensity over y in [yLo, yHi] (an upper bound on how solid an island can be).
 inline double MinIslandFall(double yLo, double yHi) {
-    auto fall = [](double y) {
-        const double t = (y - kIslandCenter) / kIslandHalf;
-        return t < 0.0 ? 1.4 * std::pow(-t, 1.2) : 2.6 * t * t;
-    };
     if (yLo <= kIslandCenter && yHi >= kIslandCenter) return 0.0;
-    return std::min(fall(yLo), fall(yHi));
+    return std::min(IslandFall(yLo), IslandFall(yHi));
 }
 
 // ---------------------------------------------------------------------------
@@ -432,7 +430,7 @@ LodParams MakeLodParams(int lod, int cascade) {
     p.stride = p.bd >= 16 ? 4 : (p.bd >= 8 ? 2 : 1);
     p.overhang = p.voxel <= kOverhangMaxVoxel ? kOverhangAmp : 0.0;
     p.caveDepth = p.voxel <= kCaveMaxVoxel ? kCaveMaxDepth : 0.0;
-    p.islands = false; // p.voxel <= kIslandMaxVoxel;
+    p.islands = false;  // floating islands are compiled in but currently disabled
     return p;
 }
 

@@ -20,7 +20,7 @@
 Renderer::Renderer(std::string title) : title(title)
 {
 }
-bool Renderer::Init(int width, int height, float scale)
+bool Renderer::Init(int width, int height, float scale, bool hidden)
 {
     w = width / scale;
     h = height / scale;
@@ -34,8 +34,8 @@ bool Renderer::Init(int width, int height, float scale)
         return false;
 
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
-    window = SDL_CreateWindow(title.c_str(), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, w, h,
-                              SDL_WINDOW_SHOWN | SDL_WINDOW_OPENGL);
+    const Uint32 flags = SDL_WINDOW_OPENGL | (hidden ? SDL_WINDOW_HIDDEN : SDL_WINDOW_SHOWN);
+    window = SDL_CreateWindow(title.c_str(), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, w, h, flags);
     if (!window)
         return false;
     context = SDL_GL_CreateContext(window);

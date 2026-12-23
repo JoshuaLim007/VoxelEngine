@@ -70,7 +70,8 @@ namespace cudaNoise {
 		return ((float)noiseVal / (float)0xffffffff);
 	}
 
-	// Clamps val between [min, max]
+	// Clamps val to [0, 1]. The min/max arguments are unused; spots/worley pass a size
+	// as the upper bound and rely on this [0, 1] behaviour.
 	__device__ __forceinline__ float clamp(float val, float min, float max)
 	{
 		if (val < 0.0f)
@@ -81,27 +82,27 @@ namespace cudaNoise {
 		return val;
 	}
 
-	// Maps from the signed range [0, 1] to unsigned [-1, 1]
+	// Maps from the unsigned range [0, 1] to signed [-1, 1]
 	// NOTE: no clamping
 	__device__ __forceinline__ float mapToSigned(float input)
 	{
 		return input * 2.0f - 1.0f;
 	}
 
-	// Maps from the unsigned range [-1, 1] to signed [0, 1]
+	// Maps from the signed range [-1, 1] to unsigned [0, 1]
 	// NOTE: no clamping
 	__device__ __forceinline__ float mapToUnsigned(float input)
 	{
 		return input * 0.5f + 0.5f;
 	}
 
-	// Maps from the signed range [0, 1] to unsigned [-1, 1] with clamping
+	// Maps from the unsigned range [0, 1] to signed [-1, 1] with clamping
 	__device__ __forceinline__ float clampToSigned(float input)
 	{
 		return __saturatef(input) * 2.0f - 1.0f;
 	}
 
-	// Maps from the unsigned range [-1, 1] to signed [0, 1] with clamping
+	// Maps from the signed range [-1, 1] to unsigned [0, 1] with clamping
 	__device__ __forceinline__ float clampToUnsigned(float input)
 	{
 		return __saturatef(input * 0.5f + 0.5f);

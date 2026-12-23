@@ -53,7 +53,7 @@ class Renderer
     Renderer(std::string);
     void AddRenderEventCallback(std::function<void(const CallbackData &)>);
     ~Renderer();
-    bool Init(int width, int height, float scale);
+    bool Init(int width, int height, float scale, bool hidden = false);
     void Close();
     bool Render(double& frameTime);
     // Called with the milliseconds spent drawing the quad and swapping the window.

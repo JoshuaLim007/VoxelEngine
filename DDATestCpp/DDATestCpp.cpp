@@ -1,5 +1,4 @@
 
-
 #include "DDA.cuh"
 #include <SDL.h>
 #include <fstream>
@@ -8,256 +7,11 @@ using namespace GPUDDA;
 
 #undef main
 #include <cmath>
-#include <limits>
 #include <string>
 #include <tuple>
 #include <vector>
-#ifdef _DEBUG
-#define RECORD_INTERSECTED_POINTS
-#else
-#undef RECORD_INTERSECTED_POINTS
-#endif
 
 #define RAYS 1000000
-
-#ifdef RECORD_INTERSECTED_POINTS
-std::vector<float2> interSectedPoints = {};
-#endif
-void DDARayTraversal(VoxelBuffer<2> VoxelBuffer, float2 start, float2 direction, float4 *bounds, int max_steps,
-                     float4 *per_voxel_bounds, int per_voxel_bounds_scale,
-
-                     // return values
-                     bool *out_hit, bool *out_isOutOfBounds, float2 *out_HitCell, float2 *out_HitIntersectedPoint,
-                     int *out_stepsTaken)
-{
-    float x = start.x;
-    float y = start.y;
-    float dx = direction.x;
-    float dy = direction.y;
-
-    int cell_x = static_cast<int>(x);
-    int cell_y = static_cast<int>(y);
-
-    int step_x = (dx > 0) ? 1 : -1;
-    int step_y = (dy > 0) ? 1 : -1;
-
-    float tDelta_x = (dx != 0) ? fabs(1.0f / dx) : std::numeric_limits<float>::infinity();
-    float tDelta_y = (dy != 0) ? fabs(1.0f / dy) : std::numeric_limits<float>::infinity();
-
-    float tMax_x = (dx != 0) ? (((cell_x + (step_x > 0)) - x) / dx) : std::numeric_limits<float>::infinity();
-    float tMax_y = (dy != 0) ? (((cell_y + (step_y > 0)) - y) / dy) : std::numeric_limits<float>::infinity();
-
-    *out_HitIntersectedPoint = make_float2(x, y);
-    *out_hit = false;
-    *out_isOutOfBounds = false;
-    *out_stepsTaken = 0;
-
-    int rows = VoxelBuffer.dimensions[1];
-    int cols = VoxelBuffer.dimensions[0];
-    auto grid = VoxelBuffer.grid;
-
-    for (int step = 0; step < max_steps; ++step)
-    {
-        if (0 <= cell_x && cell_x < cols && 0 <= cell_y && cell_y < rows)
-        {
-            *out_HitCell = make_float2(cell_x, cell_y);
-            if (per_voxel_bounds)
-            {
-                int idx = (cell_y * cols + cell_x);
-                float bmin_x = per_voxel_bounds[idx].x + cell_x * per_voxel_bounds_scale;
-                float bmin_y = per_voxel_bounds[idx].y + cell_y * per_voxel_bounds_scale;
-                float bmax_x = per_voxel_bounds[idx].z + 1 + cell_x * per_voxel_bounds_scale;
-                float bmax_y = per_voxel_bounds[idx].w + 1 + cell_y * per_voxel_bounds_scale;
-                if (grid[cell_y * cols + cell_x] == 1 && bmin_x <= bmax_x)
-                {
-                    float temp_x = start.x * per_voxel_bounds_scale;
-                    float temp_y = start.y * per_voxel_bounds_scale;
-                    if (RayIntersectsAABB(make_float2(temp_x, temp_y), direction, make_float2(bmin_x, bmin_y),
-                                          make_float2(bmax_x, bmax_y), nullptr, nullptr))
-                    {
-                        *out_hit = true;
-                        break;
-                    }
-                }
-            }
-            else
-            {
-                if (grid[cell_y * cols + cell_x] == 1)
-                {
-                    *out_hit = true;
-                    break;
-                }
-            }
-        }
-        else
-        {
-            *out_isOutOfBounds = true;
-            break;
-        }
-
-        float intersect_x = 0;
-        float intersect_y = 0;
-        if (tMax_x < tMax_y)
-        {
-            intersect_x = cell_x + (step_x > 0);
-            intersect_y = y + (tMax_x * dy);
-            cell_x += step_x;
-            tMax_x += tDelta_x;
-        }
-        else
-        {
-            intersect_x = x + (tMax_y * dx);
-            intersect_y = cell_y + (step_y > 0);
-            cell_y += step_y;
-            tMax_y += tDelta_y;
-        }
-
-        if (bounds)
-        {
-            int min_x = bounds->x;
-            int min_y = bounds->y;
-            int max_x = bounds->z;
-            int max_y = bounds->w;
-            if (!(min_x <= intersect_x && intersect_x <= max_x && min_y <= intersect_y && intersect_y <= max_y))
-            {
-                *out_isOutOfBounds = true;
-                break;
-            }
-        }
-
-        *out_stepsTaken += 1;
-#ifdef RECORD_INTERSECTED_POINTS
-        interSectedPoints.push_back(make_float2(intersect_x, intersect_y));
-#endif
-        *out_HitIntersectedPoint = make_float2(intersect_x, intersect_y);
-    }
-}
-
-float2 Raytrace(float2 origin, float2 ray, VoxelBuffer<2> chunks, VoxelBuffer<2> *chunksData,
-                float4 *chunkBoundingBoxes, int factor)
-{
-    float rayLen = sqrt(ray.x * ray.x + ray.y * ray.y);
-    ray.x /= rayLen;
-    ray.y /= rayLen;
-#ifdef RECORD_INTERSECTED_POINTS
-    interSectedPoints.clear();
-#endif
-    float2 previous_cell = make_float2(-1, -1);
-    int total_steps = 0;
-
-    // in chunk space
-    float2 start = origin; // make_float2(0, 0);
-    start.x /= factor;
-    start.y /= factor;
-    float2 direction = ray; // make_float2(1, 1);
-    float eps = 1e-5;
-    if (!(start.x >= 0 && start.y >= 0 && start.x < chunks.dimensions[1] && start.y < chunks.dimensions[0]))
-    {
-        float2 intersect;
-        if (RayIntersectsAABB(start, direction, make_float2(0, 0),
-                              make_float2(chunks.dimensions[1], chunks.dimensions[0]), &intersect, nullptr))
-        {
-            if (intersect.x == chunks.dimensions[0])
-                intersect.x -= eps;
-            if (intersect.y == chunks.dimensions[1])
-                intersect.y -= eps;
-            start = intersect;
-        }
-    }
-
-    float2 hitPosition = make_float2(0, 0);
-    while (true)
-    {
-        bool hit = false;
-        bool isOutOfBounds = false;
-        float2 hitCell;
-        float2 hitIntersectedPoint;
-        int stepsTaken;
-        float2 start_high_res;
-#ifdef RECORD_INTERSECTED_POINTS
-        int sidx = interSectedPoints.size();
-#endif
-        DDARayTraversal(chunks, start, direction, nullptr, 100, chunkBoundingBoxes, factor, &hit, &isOutOfBounds,
-                        &hitCell, &hitIntersectedPoint, &stepsTaken);
-#ifdef RECORD_INTERSECTED_POINTS
-        for (size_t i = sidx; i < interSectedPoints.size(); i++)
-        {
-            interSectedPoints[i].x *= factor;
-            interSectedPoints[i].y *= factor;
-        }
-#endif
-        total_steps += stepsTaken;
-        start_high_res = make_float2(hitIntersectedPoint.x * factor, hitIntersectedPoint.y * factor);
-        hitPosition = start_high_res;
-
-        if (hit && !isOutOfBounds)
-        {
-            float4 chunkBounds;
-            if (previous_cell.x == hitCell.x && previous_cell.y == hitCell.y)
-            {
-                break;
-            }
-            previous_cell = hitCell;
-            chunkBounds.x = 0;
-            chunkBounds.y = 0;
-            chunkBounds.z = factor;
-            chunkBounds.w = factor;
-
-            bool hit1 = false;
-            bool isOutOfBounds1 = false;
-            float2 hitCell1;
-            float2 hitIntersectedPoint1;
-            int stepsTaken1;
-
-            start_high_res.x -= hitCell.x * factor;
-            start_high_res.y -= hitCell.y * factor;
-            VoxelBuffer chunkData = chunksData[(int)(hitCell.y * chunks.dimensions[0] + hitCell.x)];
-
-#ifdef RECORD_INTERSECTED_POINTS
-            int sidx = interSectedPoints.size();
-#endif
-
-            if (start_high_res.x == factor)
-                start_high_res.x -= eps;
-            if (start_high_res.y == factor)
-                start_high_res.y -= eps;
-
-            DDARayTraversal(chunkData, start_high_res, direction, &chunkBounds, 100, nullptr, 0, &hit1, &isOutOfBounds1,
-                            &hitCell1, &hitIntersectedPoint1, &stepsTaken1);
-
-#ifdef RECORD_INTERSECTED_POINTS
-            for (size_t i = sidx; i < interSectedPoints.size(); i++)
-            {
-                interSectedPoints[i].x += hitCell.x * factor;
-                interSectedPoints[i].y += hitCell.y * factor;
-            }
-#endif
-            total_steps += stepsTaken1;
-
-            hitPosition = hitIntersectedPoint1;
-            hitPosition.x += hitCell.x * factor;
-            hitPosition.y += hitCell.y * factor;
-
-            if (!hit1)
-            {
-                start = make_float2(hitIntersectedPoint1.x + eps * direction.x + hitCell.x * factor,
-                                    hitIntersectedPoint1.y + eps * direction.y + hitCell.y * factor);
-                start.x /= factor;
-                start.y /= factor;
-                continue;
-            }
-            else
-            {
-                break;
-            }
-        }
-        else
-        {
-            break;
-        }
-    }
-    return hitPosition;
-}
 
 // Function to initialize SDL and create a window
 bool initSDL(SDL_Window **window, SDL_Renderer **renderer, int width, int height)
@@ -346,9 +100,6 @@ int main()
     SDL_SetRenderDrawColor(renderer, 0xFF, 0xFF, 0xFF, 0xFF);
     SDL_RenderClear(renderer);
 
-    int window_width, window_height;
-    SDL_GetWindowSize(window, &window_width, &window_height);
-
     VoxelRaytracer2D raytracer(RAYS);
     raytracer.UploadVoxelBuffer(low_res_buffer);
     raytracer.UploadVoxelBufferDataBounds(reinterpret_cast<Bounds<float2> *>(low_res_chunk_bounds),
@@ -356,14 +107,12 @@ int main()
     raytracer.UploadVoxelBufferDatas(low_res_grid_data, low_res_buffer.dimensions[0] * low_res_buffer.dimensions[1]);
     raytracer.SetFactor(factor);
 
-    // Add these variables at the beginning of the main function
     int offsetX = 0, offsetY = 0;
     bool dragging = false;
     int lastMouseX = 0, lastMouseY = 0;
     float2 origin = make_float2(0, 0);
     float2 ray = make_float2(1, 1);
 
-    // Variables to track setting position and ray direction
     bool setPosition = false;
     bool setRayDirection = false;
     auto scale = 8;
@@ -372,7 +121,6 @@ int main()
     std::vector<float2> rayDirections(rays);
     std::vector<float2> origins(rays);
 
-    // Modify the event loop to handle mouse and keyboard events
     while (!quit)
     {
         while (SDL_PollEvent(&e) != 0)
@@ -447,10 +195,7 @@ int main()
             rayDirections[i] = make_float2(cos(angle), sin(angle));
         }
 
-        // auto tempPos = make_float2(origin.x + offsetX / scale, origin.y + offsetY / scale);
-        // auto hitPos = Raytrace(origin, ray, low_res_buffer, low_res_grid_data, low_res_chunk_bounds, factor);
         auto gpuHitPos = raytracer.Raytrace(origins, rayDirections);
-        float2 hitPos = gpuHitPos.hitPoint[0];
 
         SDL_SetRenderDrawColor(renderer, 0xFF, 0xFF, 0xFF, 0xFF);
         SDL_RenderClear(renderer);
@@ -479,9 +224,6 @@ int main()
                     SDL_SetRenderDrawColor(renderer, 0xAF, 0xD8, 0xE6, 0xFF); // Light pastel blue color
                     SDL_RenderFillRect(renderer, &rect);
                 }
-
-                float4 bounds = low_res_chunk_bounds[y * low_res_buffer.dimensions[0] + x];
-                SDL_Rect boundsRect;
 
                 // Draw the smaller voxels within each chunk
                 VoxelBuffer<2> chunkData = low_res_grid_data[y * low_res_buffer.dimensions[0] + x];
@@ -557,8 +299,6 @@ int main()
             }
         }
 
-        // Draw the line from origin to ray * inf
-
         // Draw a ray for each ray in rayDirections buffer
         int is = 10000;
         for (int i = 0; i < rays; i += is)
@@ -579,24 +319,6 @@ int main()
 
         int radius = 5;
 
-#ifdef RECORD_INTERSECTED_POINTS
-        for (size_t i = 0; i < interSectedPoints.size(); i++)
-        {
-            auto point = interSectedPoints[i];
-            for (int w = 0; w < radius * 2; w++)
-            {
-                for (int h = 0; h < radius * 2; h++)
-                {
-                    int dx = radius - w; // horizontal offset
-                    int dy = radius - h; // vertical offset
-                    if ((dx * dx + dy * dy) <= (radius * radius))
-                    {
-                        SDL_RenderDrawPoint(renderer, point.x * scale + dx + offsetX, point.y * scale + dy + offsetY);
-                    }
-                }
-            }
-        }
-#endif
         for (size_t i = 0; i < rays; i += is)
         {
             SDL_SetRenderDrawColor(renderer, 0xFF, 0x00, 0x00, 0xFF); // Red color

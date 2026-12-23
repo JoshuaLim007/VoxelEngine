@@ -1,4 +1,4 @@
-// DDARaytracer.cpp : This file contains the 'main' function. Program execution begins and ends there.
+// VoxelApp: streamed voxel raytracer.
 //
 
 #include "VolumeRaytracer.cuh"
@@ -8,6 +8,8 @@
 #include "PostProcess.cuh"
 #include "TerrainGenerator.h"
 #include "BloomPassOptical.cuh"
+#include "AgentSession.h"
+#include "ObservationWriter.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -15,6 +17,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -56,6 +59,10 @@ constexpr double kStartClearanceMetres = 12.0;
 //   --mc-stutter-ms X      a frame slower than this is a stutter (default 16.7)
 //   --profile file.csv     write the per-frame monte-carlo table once, at the end
 //   --timeline file.json   record a Chrome/Perfetto timeline and write it on exit (F4 writes it too)
+//   --observe dir          settle, write an agent observation bundle (PNG + JSON) and exit
+//   --observe-dir dir      directory for --agent / --observe output (default agent-out)
+//   --agent                live JSON session on stdin/stdout; window stays open
+//   --hidden               create a hidden SDL window (CUDA-GL still works)
 struct Options
 {
     std::string capturePath;
@@ -84,6 +91,10 @@ struct Options
     double mcStutterMs = 16.7;
     std::string profilePath;
     std::string timelinePath;
+    std::string observePath;
+    std::string observeDir = "agent-out";
+    bool agent = false;
+    bool hidden = false;
 };
 
 static Options ParseOptions(int argc, char **argv)
@@ -129,7 +140,12 @@ static Options ParseOptions(int argc, char **argv)
         else if (a == "--mc-stutter-ms" && next(1)) o.mcStutterMs = std::max(0.0, std::atof(argv[++i]));
         else if (a == "--profile" && next(1)) o.profilePath = argv[++i];
         else if (a == "--timeline" && next(1)) o.timelinePath = argv[++i];
+        else if (a == "--observe" && next(1)) o.observePath = argv[++i];
+        else if (a == "--observe-dir" && next(1)) o.observeDir = argv[++i];
+        else if (a == "--agent") o.agent = true;
+        else if (a == "--hidden") o.hidden = true;
     }
+    if (!o.observePath.empty()) o.observeDir = o.observePath;
     return o;
 }
 
@@ -167,7 +183,7 @@ static McPose MakeMonteCarloPose(std::mt19937& rng, double radiusWorld)
     return p;
 }
 
-static void DumpTimeline()
+static void DumpTimeline(bool waitKey)
 {
     GPUDDA::GpuProfiler::Get().Finish();
     auto& p = GPUDDA::FrameProfiler::Get();
@@ -177,7 +193,40 @@ static void DumpTimeline()
     } else {
         std::printf("[Timeline] could not write %s\n", p.Path());
     }
-	getchar();
+    if (waitKey) getchar();
+}
+
+static constexpr float kDegToRad = 3.14159265f / 180.0f;
+static constexpr float kRadToDeg = 180.0f / 3.14159265f;
+static constexpr float kPitchLimit = 1.55334306f;
+
+static void ClampPitch(float& pitch)
+{
+    if (pitch > kPitchLimit) pitch = kPitchLimit;
+    if (pitch < -kPitchLimit) pitch = -kPitchLimit;
+}
+
+// Inverse of Graphics::GetDirections: cam_forward is the look/move direction.
+static void LookAtAngles(double camX, double camY, double camZ,
+                         double tx, double ty, double tz,
+                         float& pitch, float& yaw)
+{
+    double dx = tx - camX, dy = ty - camY, dz = tz - camZ;
+    const double len = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (len < 1.0e-9) return;
+    dx /= len; dy /= len; dz /= len;
+    pitch = static_cast<float>(std::asin(std::max(-1.0, std::min(1.0, dy))));
+    yaw = static_cast<float>(std::atan2(-dx, -dz));
+    ClampPitch(pitch);
+}
+
+static bool ViewsContain(const std::string& views, const char* name)
+{
+    if (views == "all") return true;
+    if (views == "default" || views.empty())
+        return std::strcmp(name, "shaded") == 0 || std::strcmp(name, "overlay") == 0
+            || std::strcmp(name, "contact") == 0 || std::strcmp(name, "state") == 0;
+    return views.find(name) != std::string::npos;
 }
 
 static std::string FrameStats(std::vector<double> t);
@@ -283,7 +332,10 @@ static std::string FrameStats(std::vector<double> t)
     std::sort(t.begin(), t.end());
     auto pct = [&](double p) { return t[std::min(t.size() - 1, static_cast<size_t>(p * (t.size() - 1) + 0.5))] * 1000.0; };
     const size_t over = t.end() - std::upper_bound(t.begin(), t.end(), 1.0 / 144.0);
-    s << "n=" << t.size() << " p50=" << pct(0.5) << " p99=" << pct(0.99) << " max=" << t.back() * 1000.0
+    double sum = 0.0;
+    for (double v : t) sum += v;
+    s << "n=" << t.size() << " avg=" << (sum / (double)t.size()) * 1000.0
+      << " p50=" << pct(0.5) << " p99=" << pct(0.99) << " max=" << t.back() * 1000.0
       << " ms, " << over << " over 6.94 ms (144 fps)";
     return s.str();
 }
@@ -296,20 +348,37 @@ int main(int argc, char **argv)
         return 1;
     }
     const auto appStart = std::chrono::steady_clock::now();
-    const Options opts = ParseOptions(argc, argv);
+    Options opts = ParseOptions(argc, argv);
     const bool monteCarlo = opts.monteCarlo > 0;
     const bool captureMode = !opts.capturePath.empty() && !monteCarlo;
+    const bool observeMode = !opts.observePath.empty() && !monteCarlo && !opts.agent;
+    const bool agentMode = opts.agent && !monteCarlo;
+    const bool machineMode = captureMode || monteCarlo || observeMode || agentMode;
+    // Scope recording and CUDA timing events stay off unless a timeline was requested.
+    GPUDDA::FrameProfiler::Get().SetEnabled(!opts.timelinePath.empty());
     if (!opts.timelinePath.empty())
         GPUDDA::FrameProfiler::Get().SetPath(opts.timelinePath.c_str());
 
-    constexpr int factor = GPUDDA::STREAM_BRICK_DIM;
     Renderer renderer("SDL Window");
-    if (!renderer.Init(width, height, 1.0f))
+    if (!renderer.Init(width, height, 1.0f, opts.hidden))
     {
         return 1;
     }
     Logger::getInstance().SetInterval(0.25f);
-    if (captureMode || monteCarlo) Logger::getInstance().setEnabled(false);
+    if (machineMode) Logger::getInstance().setEnabled(false);
+
+    ObservationWriter observer;
+    std::unique_ptr<AgentSession> agentSession;
+    if (observeMode || agentMode || captureMode) {
+        if (!observer.Init(width, height, opts.observeDir)) {
+            std::cerr << "Could not initialise the observation writer\n";
+            return 1;
+        }
+    }
+    if (agentMode) {
+        agentSession = std::make_unique<AgentSession>();
+        agentSession->Start(opts.observeDir);
+    }
 
     // Streaming manager owns all GPU voxel memory
     GPUDDA::ChunkStreamingManager streamingMgr;
@@ -333,7 +402,6 @@ int main(int argc, char **argv)
     float3 cam_up      = {0, 1, 0};
     float3 cam_right   = {1, 0, 0};
     float3 cam_forward = {0, 0, 1};
-    constexpr float kDegToRad = 3.14159265f / 180.0f;
     float3 cam_eular   = {opts.pitchDeg * kDegToRad, opts.yawDeg * kDegToRad, 0};
 
     // Block until the chunks around the camera are loaded to show something
@@ -356,8 +424,8 @@ int main(int argc, char **argv)
 
     const size_t frameBytes = static_cast<size_t>(width) * height * sizeof(PixelData);
     // The trace keeps one image: checkerboard frames fill alternate pixels and leave the
-    // other field from the previous frame. Display copies are separate so presenting the
-    // last finished image does not wipe that field.
+    // other field from the previous frame. shown[2] is the present-ready pair: the last
+    // post pass writes the current slot, and the next frame presents the other slot.
     cudaMalloc(&traceImage, frameBytes);
     cudaMemset(traceImage, 0, frameBytes);
     for (int i = 0; i < 2; ++i) {
@@ -386,6 +454,7 @@ int main(int argc, char **argv)
     double settledFrameTime = 0.0;
     double maxFrameTime = 0.0;
     double maxUpdateMs = 0.0, maxFlushMs = 0.0, maxRenderMs = 0.0, maxKernelMs = 0.0, settledKernelMs = 0.0;
+    int settledKernelN = 0;
     double sumUpdateMs = 0.0, sumFlushMs = 0.0;
     int timedFrames = 0;
     // Kernel timing: the events of frame N are read in frame N + 1, when they have completed.
@@ -419,11 +488,13 @@ int main(int argc, char **argv)
         const char* name;
         std::vector<double> times;   // frame times (s)
         double update = 0, flush = 0, kernel = 0;
+        int kernelN = 0;
         unsigned long long trace[GPUDDA::STAT_COUNT] = {};
-        void Clear() { times.clear(); update = flush = kernel = 0; std::fill(std::begin(trace), std::end(trace), 0ull); }
+        void Clear() { times.clear(); update = flush = kernel = 0; kernelN = 0; std::fill(std::begin(trace), std::end(trace), 0ull); }
     };
     Phase phases[3] = {{"settled"}, {"loading"}, {"flight"}};
     double lastKernelMs = 0.0;
+    bool kernelSampleFresh = false;
     bool reached50 = false, reached90 = false;
     double t50 = 0.0, t90 = 0.0;
     auto secondsSinceStart = [&]() {
@@ -447,6 +518,168 @@ int main(int argc, char **argv)
         p.Add("present.swap", p.Frame(), p.NowUs() - ms * 1000.0, static_cast<float>(ms * 1000.0), 0, false);
     });
 
+    ProfileWindow profileWindow;
+    profileWindow.frameMs.reserve(512);
+    profileWindow.kernelMs.reserve(512);
+    int observeSettle = 0;
+    bool observeDone = false;
+    std::string pendingOp;
+    int pendingId = 0;
+    int pendingWait = 0;
+    int pendingSettle = 0;
+    int pendingMax = 12000;
+    AgentCommand pendingCmd;
+    bool agentOwnsCamera = agentMode;
+    double shownFpsForObserve = 0.0;
+    double shownMsForObserve = 0.0;
+
+    auto fillState = [&](const GPUDDA::StreamingStats& st, bool settled) {
+        ObserveState s;
+        s.frame = static_cast<uint64_t>(evFrame);
+        s.hud.fps = shownFpsForObserve;
+        s.hud.frameMs = shownMsForObserve;
+        s.hud.kernelMs = lastKernelMs;
+        s.hud.camX = cam_pos.x; s.hud.camY = cam_pos.y; s.hud.camZ = cam_pos.z;
+        s.hud.yawDeg = cam_eular.y * kRadToDeg;
+        s.hud.pitchDeg = cam_eular.x * kRadToDeg;
+        s.hud.loaded = st.loaded;
+        s.hud.total = st.total_chunks;
+        s.hud.queued = st.queued;
+        s.hud.inFlight = st.in_flight;
+        s.hud.poolUsedMb = static_cast<uint32_t>(st.pool_used_words * 4 / (1024 * 1024));
+        s.hud.poolTotalMb = static_cast<uint32_t>(st.pool_total_words * 4 / (1024 * 1024));
+        s.hud.debugView = debugView;
+        s.hud.settled = settled;
+        s.loaded = st.loaded;
+        s.total = st.total_chunks;
+        s.inFlight = st.in_flight;
+        s.queued = st.queued;
+        s.starved = st.starved;
+        s.poolUsedMb = static_cast<uint32_t>(st.pool_used_words * 4 / (1024 * 1024));
+        s.poolTotalMb = static_cast<uint32_t>(st.pool_total_words * 4 / (1024 * 1024));
+        s.cascades = st.cascades;
+        s.distanceFieldValid = st.distance_field_valid;
+        s.lodBias = st.lod_bias;
+        const GPUDDA::StreamFrameProfile& sp = streamingMgr.LastFrameProfile();
+        s.waitMs = sp.wait_ms;
+        s.evictMs = sp.evict_ms;
+        s.scanMs = sp.scan_ms;
+        s.queueMs = sp.queue_ms;
+        s.integrateMs = sp.integrate_ms;
+        s.uploadMs = sp.upload_ms;
+        s.uploadBytes = sp.upload_bytes;
+        s.integrated = sp.integrated;
+        s.fxaa = fxaaPass->enabled;
+        s.bloom = bloomPass->enabled;
+        s.statsEnabled = opts.stats;
+        s.lodThreshold = lodSettings.pixel_threshold;
+        s.settleFrames = observeSettle;
+        return s;
+    };
+
+    auto retraceView = [&](int view, void* dst) {
+        GPUDDA::Graphics::SetDebugView(view);
+        GPUDDA::Graphics::GetDirections(cam_eular, &cam_forward, &cam_up, &cam_right);
+        const GPUDDA::CascadeTable table = streamingMgr.BuildCascadeTable(cam_pos.x, cam_pos.y, cam_pos.z);
+        for (int i = 0; i < 2; ++i) {
+            streamingMgr.JoinCopiesTo(renderStream);
+            GPUDDA::Graphics::RenderScreenCascades(table, width, height, traceImage,
+                make_double3(cam_pos.x, cam_pos.y, cam_pos.z), cam_forward, cam_up, cam_right, renderStream);
+            cudaEventRecord(evStop[0], renderStream);
+            streamingMgr.NoteTraceFinished(evStop[0]);
+            postProcessor.Run(traceImage, width, height, renderStream, dst);
+        }
+        cudaStreamSynchronize(renderStream);
+    };
+
+    auto writeObservation = [&](int id, const std::string& views, const GPUDDA::StreamingStats& st, bool settled) -> ObserveFiles {
+        ObserveFiles files;
+        const int savedView = debugView;
+        std::vector<uint8_t> shaded, lod, normals, steps, shading, overlay, contact;
+        retraceView(0, shown[0]);
+        observer.Readback(shown[0], renderStream, shaded);
+        retraceView(1, shown[0]);
+        observer.Readback(shown[0], renderStream, lod);
+        retraceView(4, shown[0]);
+        observer.Readback(shown[0], renderStream, normals);
+        retraceView(2, shown[0]);
+        observer.Readback(shown[0], renderStream, steps);
+        if (ViewsContain(views, "shading") || views == "all") {
+            retraceView(3, shown[0]);
+            observer.Readback(shown[0], renderStream, shading);
+        }
+        retraceView(savedView, shown[0]);
+        GPUDDA::Graphics::SetDebugView(savedView);
+        debugView = savedView;
+
+        const ObserveState state = fillState(st, settled);
+        if (ViewsContain(views, "shaded") || views == "default" || views == "all") {
+            files.shaded = observer.FileFor(id, "shaded.png");
+            observer.WritePng(files.shaded, shaded, static_cast<int>(width), static_cast<int>(height));
+        }
+        if (ViewsContain(views, "overlay") || views == "default" || views == "all") {
+            observer.MakeOverlay(shaded, state.hud, overlay);
+            files.overlay = observer.FileFor(id, "overlay.png");
+            observer.WritePng(files.overlay, overlay, static_cast<int>(width), static_cast<int>(height));
+        }
+        if (ViewsContain(views, "contact") || views == "default" || views == "all") {
+            int cw = 0, ch = 0;
+            observer.MakeContact(shaded, lod, normals, steps, contact, cw, ch);
+            files.contact = observer.FileFor(id, "contact.png");
+            observer.WritePng(files.contact, contact, cw, ch);
+        }
+        if (ViewsContain(views, "lod") || views == "all") {
+            files.lod = observer.FileFor(id, "lod.png");
+            observer.WritePng(files.lod, lod, static_cast<int>(width), static_cast<int>(height));
+        }
+        if (ViewsContain(views, "normals") || views == "all") {
+            files.normals = observer.FileFor(id, "normals.png");
+            observer.WritePng(files.normals, normals, static_cast<int>(width), static_cast<int>(height));
+        }
+        if (ViewsContain(views, "steps") || views == "all") {
+            files.steps = observer.FileFor(id, "steps.png");
+            observer.WritePng(files.steps, steps, static_cast<int>(width), static_cast<int>(height));
+        }
+        if ((ViewsContain(views, "shading") || views == "all") && !shading.empty()) {
+            files.shading = observer.FileFor(id, "shading.png");
+            observer.WritePng(files.shading, shading, static_cast<int>(width), static_cast<int>(height));
+        }
+        files.state = observer.FileFor(id, "state.json");
+        observer.WriteStateJson(files.state, state);
+        files.profile = observer.FileFor(id, "profile.json");
+        observer.WriteProfileJson(files.profile, profileWindow, state);
+        return files;
+    };
+
+    auto filesJson = [&](const ObserveFiles& f) {
+        std::ostringstream o;
+        o << "{";
+        bool first = true;
+        auto add = [&](const char* k, const std::string& v) {
+            if (v.empty()) return;
+            if (!first) o << ',';
+            first = false;
+            std::string escaped;
+            for (char c : v) {
+                if (c == '\\') escaped += "\\\\";
+                else escaped.push_back(c);
+            }
+            o << "\"" << k << "\":\"" << escaped << "\"";
+        };
+        add("shaded", f.shaded);
+        add("overlay", f.overlay);
+        add("contact", f.contact);
+        add("lod", f.lod);
+        add("normals", f.normals);
+        add("steps", f.steps);
+        add("shading", f.shading);
+        add("state", f.state);
+        add("profile", f.profile);
+        add("timeline", f.timeline);
+        o << "}";
+        return o.str();
+    };
+
     renderer.AddRenderEventCallback([&](const CallbackData &data) {
         GPUDDA::FrameProfiler::Get().BeginFrame(static_cast<uint64_t>(evFrame));
 		GPUDDA::CpuScope frameScope("frame");
@@ -461,7 +694,7 @@ int main(int argc, char **argv)
             }
             if (e.type == SDL_MOUSEBUTTONDOWN)
             {
-                if (e.button.button == SDL_BUTTON_LEFT)
+                if (e.button.button == SDL_BUTTON_LEFT && !agentOwnsCamera)
                 {
                     clicking = true;
                     SDL_SetRelativeMouseMode(SDL_TRUE);
@@ -499,8 +732,9 @@ int main(int argc, char **argv)
             mcRows.back().wall_ms = data.deltaTime * 1000.0;
 
         if (keyboard.down(SDL_SCANCODE_F4)) {
+            GPUDDA::FrameProfiler::Get().SetEnabled(true);
             GPUDDA::CpuScope dumpScope("profiler.dump");
-            DumpTimeline();
+            DumpTimeline(!machineMode);
         }
         if (keyboard.down(SDL_SCANCODE_F3))
         {
@@ -547,7 +781,7 @@ int main(int argc, char **argv)
             cam_eular.y = pose.yaw;
         }
 
-        if (!captureMode && !monteCarlo)
+        if (!captureMode && !monteCarlo && !observeMode && !agentOwnsCamera)
         {
             if (keyboard.held(SDL_SCANCODE_W))
             {
@@ -658,13 +892,13 @@ int main(int argc, char **argv)
         const void *d_final = [&] {
             GPUDDA::CpuScope postCpu("post");
             GPUDDA::GpuScope postGpu("gpu.post", renderStream);
-            return postProcessor.Run(traceImage, width, height, renderStream);
+            return postProcessor.Run(traceImage, width, height, renderStream, shown[ev]);
         }();
-        cudaMemcpyAsync(shown[ev], d_final, frameBytes, cudaMemcpyDeviceToDevice, renderStream);
         cudaEventRecord(frameReady[ev], renderStream);
         const auto t3 = tick();
         {
         GPUDDA::CpuScope queryScope("gpu.query");
+        kernelSampleFresh = false;
         if (evFrame > 0)
         {
             const cudaError_t qs = cudaEventQuery(evStart[ev ^ 1]);
@@ -676,9 +910,11 @@ int main(int argc, char **argv)
             float kernelMs = 0.0f;
             if (cudaEventElapsedTime(&kernelMs, evStart[ev ^ 1], evStop[ev ^ 1]) != cudaSuccess) kernelMs = 0.0f;
             lastKernelMs = kernelMs;
+            kernelSampleFresh = true;
             if (monteCarlo && !mcRows.empty()) mcRows.back().kernel_ms = kernelMs;
             maxKernelMs = std::max(maxKernelMs, static_cast<double>(kernelMs));
-            if (settledFrames > 0) settledKernelMs += kernelMs; else settledKernelMs = 0.0;
+            if (settledFrames > 0) { settledKernelMs += kernelMs; ++settledKernelN; }
+            else { settledKernelMs = 0.0; settledKernelN = 0; }
             }
         }
         }
@@ -693,7 +929,7 @@ int main(int argc, char **argv)
         // The stats walk every slot; refresh them only a few times a second outside capture mode.
         static GPUDDA::StreamingStats st;
         static uint32_t statsFrame = 0;
-        if (captureMode || monteCarlo || (statsFrame++ & 7u) == 0u) {
+        if (captureMode || monteCarlo || observeMode || agentMode || (statsFrame++ & 7u) == 0u) {
             GPUDDA::CpuScope statsScope("stream.stats");
             st = streamingMgr.GetStats();
         }
@@ -757,6 +993,184 @@ int main(int argc, char **argv)
                 Logger::getInstance().write("Profile", slowName[0], " ", slowMs[0], " ms");
         }
 
+        if (data.deltaTime > 1.0e-6) {
+            shownMsForObserve = data.deltaTime * 1000.0;
+            shownFpsForObserve = 1.0 / data.deltaTime;
+        }
+        if (agentMode || observeMode) {
+            profileWindow.frameMs.push_back(shownMsForObserve);
+            profileWindow.kernelMs.push_back(lastKernelMs);
+            if (profileWindow.frameMs.size() > 480) {
+                profileWindow.frameMs.erase(profileWindow.frameMs.begin());
+                profileWindow.kernelMs.erase(profileWindow.kernelMs.begin());
+            }
+        }
+
+        const bool streamIdle = st.in_flight == 0 && st.queued == 0 && st.starved == 0 && st.distance_field_valid;
+        observeSettle = streamIdle ? observeSettle + 1 : 0;
+        const bool settledNow = observeSettle > opts.settleFrames;
+
+        if (agentMode && agentSession)
+        {
+            GPUDDA::CpuScope agentScope("agent");
+            if (agentSession->StdinClosed() && pendingOp.empty())
+                data.renderer->Close();
+
+            if (pendingOp.empty())
+            {
+                AgentCommand cmd;
+                if (agentSession->Poll(cmd))
+                {
+                    if (!cmd.error.empty()) {
+                        agentSession->ReplyError(cmd.id, cmd.error);
+                    } else if (cmd.op == "hello") {
+                        std::ostringstream o;
+                        o << "{\"id\":" << cmd.id << ",\"ok\":true,\"protocol\":1"
+                          << ",\"width\":" << width << ",\"height\":" << height
+                          << ",\"world_scale\":" << GPUDDA::Terrain::WORLD_SCALE
+                          << ",\"debug_views\":[\"shaded\",\"lod\",\"steps\",\"shading\",\"normals\"]"
+                          << ",\"observe_dir\":\"" << opts.observeDir << "\"}";
+                        agentSession->ReplyRaw(o.str());
+                    } else if (cmd.op == "set_pose") {
+                        if (cmd.hasPos) { cam_pos.x = cmd.x; cam_pos.y = cmd.y; cam_pos.z = cmd.z; }
+                        if (cmd.hasYaw) cam_eular.y = cmd.yawDeg * kDegToRad;
+                        if (cmd.hasPitch) { cam_eular.x = cmd.pitchDeg * kDegToRad; ClampPitch(cam_eular.x); }
+                        GPUDDA::Graphics::GetDirections(cam_eular, &cam_forward, &cam_up, &cam_right);
+                        observeSettle = 0;
+                        const ObserveState state = fillState(st, false);
+                        std::ostringstream o;
+                        o << "{\"id\":" << cmd.id << ",\"ok\":true,\"state\":" << observer.StateJson(state) << "}";
+                        agentSession->ReplyRaw(o.str());
+                    } else if (cmd.op == "look_at") {
+                        const double tx = cmd.hasLook ? cmd.lookX : cmd.x;
+                        const double ty = cmd.hasLook ? cmd.lookY : cmd.y;
+                        const double tz = cmd.hasLook ? cmd.lookZ : cmd.z;
+                        LookAtAngles(cam_pos.x, cam_pos.y, cam_pos.z, tx, ty, tz, cam_eular.x, cam_eular.y);
+                        GPUDDA::Graphics::GetDirections(cam_eular, &cam_forward, &cam_up, &cam_right);
+                        const ObserveState state = fillState(st, settledNow);
+                        std::ostringstream o;
+                        o << "{\"id\":" << cmd.id << ",\"ok\":true,\"state\":" << observer.StateJson(state) << "}";
+                        agentSession->ReplyRaw(o.str());
+                    } else if (cmd.op == "move") {
+                        cam_pos.x += cam_forward.x * cmd.forward + cam_right.x * cmd.right;
+                        cam_pos.y += cam_forward.y * cmd.forward + cam_right.y * cmd.right + cmd.up;
+                        cam_pos.z += cam_forward.z * cmd.forward + cam_right.z * cmd.right;
+                        observeSettle = 0;
+                        const ObserveState state = fillState(st, false);
+                        std::ostringstream o;
+                        o << "{\"id\":" << cmd.id << ",\"ok\":true,\"state\":" << observer.StateJson(state) << "}";
+                        agentSession->ReplyRaw(o.str());
+                    } else if (cmd.op == "set") {
+                        if (cmd.hasDebugView) {
+                            debugView = std::max(0, std::min(cmd.debugView, GPUDDA::Graphics::DEBUG_VIEW_COUNT - 1));
+                            GPUDDA::Graphics::SetDebugView(debugView);
+                        }
+                        if (cmd.hasFxaa) fxaaPass->enabled = cmd.fxaa;
+                        if (cmd.hasBloom) bloomPass->enabled = cmd.bloom;
+                        if (cmd.hasLodThreshold) {
+                            lodSettings.pixel_threshold = cmd.lodThreshold;
+                            streamingMgr.SetLodSettings(lodSettings);
+                        }
+                        if (cmd.hasStats) {
+                            opts.stats = cmd.stats;
+                            GPUDDA::Graphics::SetTraceStats(opts.stats);
+                        }
+                        const ObserveState state = fillState(st, settledNow);
+                        std::ostringstream o;
+                        o << "{\"id\":" << cmd.id << ",\"ok\":true,\"state\":" << observer.StateJson(state) << "}";
+                        agentSession->ReplyRaw(o.str());
+                    } else if (cmd.op == "state") {
+                        const ObserveState state = fillState(st, settledNow);
+                        std::ostringstream o;
+                        o << "{\"id\":" << cmd.id << ",\"ok\":true,\"frame\":" << evFrame
+                          << ",\"settled\":" << (settledNow ? "true" : "false")
+                          << ",\"state\":" << observer.StateJson(state) << "}";
+                        agentSession->ReplyRaw(o.str());
+                    } else if (cmd.op == "profile_reset") {
+                        profileWindow.frameMs.clear();
+                        profileWindow.kernelMs.clear();
+                        agentSession->ReplyRaw(std::string("{\"id\":") + std::to_string(cmd.id) + ",\"ok\":true}");
+                    } else if (cmd.op == "wait" || cmd.op == "settle" || cmd.op == "observe" || cmd.op == "profile_dump") {
+                        pendingOp = cmd.op;
+                        pendingId = cmd.id;
+                        pendingWait = cmd.op == "wait" ? cmd.frames : 0;
+                        pendingSettle = 0;
+                        pendingMax = cmd.maxFrames;
+                        pendingCmd = cmd;
+                    } else if (cmd.op == "quit") {
+                        agentSession->ReplyRaw(std::string("{\"id\":") + std::to_string(cmd.id) + ",\"ok\":true}");
+                        data.renderer->Close();
+                    } else {
+                        agentSession->ReplyError(cmd.id, "unknown op");
+                    }
+                }
+            }
+
+            if (!pendingOp.empty())
+            {
+                --pendingMax;
+                bool done = false;
+                if (pendingOp == "wait") {
+                    done = --pendingWait <= 0;
+                } else if (pendingOp == "settle") {
+                    done = settledNow || pendingMax <= 0;
+                } else if (pendingOp == "observe") {
+                    done = true;
+                } else if (pendingOp == "profile_dump") {
+                    done = true;
+                }
+                if (done) {
+                    const ObserveState state = fillState(st, settledNow);
+                    if (pendingOp == "observe") {
+                        const ObserveFiles files = writeObservation(pendingId, pendingCmd.views, st, settledNow);
+                        std::ostringstream o;
+                        o << "{\"id\":" << pendingId << ",\"ok\":true,\"frame\":" << evFrame
+                          << ",\"settled\":" << (settledNow ? "true" : "false")
+                          << ",\"files\":" << filesJson(files)
+                          << ",\"state\":" << observer.StateJson(state) << "}";
+                        agentSession->ReplyRaw(o.str());
+                    } else if (pendingOp == "profile_dump") {
+                        ObserveFiles files;
+                        files.profile = observer.FileFor(pendingId, "profile.json");
+                        observer.WriteProfileJson(files.profile, profileWindow, state);
+                        if (pendingCmd.timeline) {
+                            GPUDDA::FrameProfiler::Get().SetEnabled(true);
+                            files.timeline = observer.FileFor(pendingId, "timeline.json");
+                            GPUDDA::GpuProfiler::Get().Finish();
+                            GPUDDA::FrameProfiler::Get().Dump(files.timeline.c_str());
+                        }
+                        std::ostringstream o;
+                        o << "{\"id\":" << pendingId << ",\"ok\":true,\"files\":" << filesJson(files)
+                          << ",\"state\":" << observer.StateJson(state) << "}";
+                        agentSession->ReplyRaw(o.str());
+                    } else {
+                        std::ostringstream o;
+                        o << "{\"id\":" << pendingId << ",\"ok\":true,\"frame\":" << evFrame
+                          << ",\"settled\":" << (settledNow ? "true" : "false")
+                          << ",\"state\":" << observer.StateJson(state) << "}";
+                        agentSession->ReplyRaw(o.str());
+                    }
+                    pendingOp.clear();
+                }
+            }
+        }
+
+        if (observeMode && !observeDone)
+        {
+            GPUDDA::CpuScope observeScope("observe");
+            ++captureFrames;
+            if (settledNow || captureFrames > 12000 || (opts.captureSeconds > 0.0 && secondsSinceStart() >= opts.captureSeconds))
+            {
+                const ObserveFiles files = writeObservation(1, "all", st, settledNow);
+                std::cout << "[Observe] wrote bundle under " << opts.observeDir
+                          << " contact=" << files.contact
+                          << " settled=" << (settledNow ? 1 : 0)
+                          << " loaded=" << st.loaded << "/" << st.total_chunks << "\n";
+                observeDone = true;
+                data.renderer->Close();
+            }
+        }
+
         if (captureMode)
         {
             GPUDDA::CpuScope captureScope("capture");
@@ -778,7 +1192,10 @@ int main(int argc, char **argv)
                 phase->times.push_back(data.deltaTime);
                 phase->update += ms(t0, t1);
                 phase->flush += ms(t1, t2);
-                phase->kernel += lastKernelMs;
+                if (kernelSampleFresh) {
+                    phase->kernel += lastKernelMs;
+                    ++phase->kernelN;
+                }
             }
             if (opts.stats)
             {
@@ -792,13 +1209,10 @@ int main(int argc, char **argv)
             if ((flyDone && settledFrames > opts.settleFrames) || captureFrames > 12000 || (opts.captureSeconds > 0.0 && secondsSinceStart() >= opts.captureSeconds) ||
                 (opts.captureAtFlyEnd && opts.hasFly && flyDone))
             {
-                // The frame lives on the GPU; read it back only to save it.
-                std::vector<PixelData> pixels(static_cast<size_t>(width) * height);
-                cudaMemcpy(pixels.data(), d_final, pixels.size() * sizeof(PixelData), cudaMemcpyDeviceToHost);
-                SDL_Surface *surf = SDL_CreateRGBSurfaceFrom(pixels.data(), width, height, 32,
-                    static_cast<int>(width * sizeof(PixelData)), 0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000);
-                SDL_SaveBMP(surf, opts.capturePath.c_str());
-                SDL_FreeSurface(surf);
+                // The frame lives on the GPU; convert with the same path as the window, then save.
+                std::vector<uint8_t> rgba;
+                observer.Readback(d_final, renderStream, rgba);
+                observer.WriteBmp(opts.capturePath, rgba);
                 std::cout << "[Capture] frames=" << captureFrames << " loaded=" << st.loaded << "/" << st.total_chunks
                           << " settle=" << secondsSinceStart() << "s"
                           << " (50% loaded at " << t50 << "s, 90% at " << t90 << "s)"
@@ -810,14 +1224,14 @@ int main(int argc, char **argv)
                           << " [max update=" << maxUpdateMs << " (avg " << sumUpdateMs / std::max(timedFrames, 1) << ") flush=" << maxFlushMs
                           << " (avg " << sumFlushMs / std::max(timedFrames, 1) << ") render+copy=" << maxRenderMs
                           << " kernel=" << maxKernelMs << "ms, avg kernel (idle)="
-                          << (settledFrames > 0 ? settledKernelMs / settledFrames : 0.0) << "ms]"
+                          << (settledKernelN > 0 ? settledKernelMs / settledKernelN : 0.0) << "ms]"
                           << " saved " << opts.capturePath << "\n";
                 for (const Phase& p : phases)
                 {
                     const double n = static_cast<double>(std::max<size_t>(p.times.size(), 1));
                     std::cout << "[Frames] " << p.name << " " << FrameStats(p.times);
                     if (!p.times.empty())
-                        std::cout << " | avg update " << p.update / n << " flush " << p.flush / n << " kernel " << p.kernel / n << " ms";
+                        std::cout << " | avg update " << p.update / n << " flush " << p.flush / n << " kernel " << (p.kernelN > 0 ? p.kernel / p.kernelN : 0.0) << " ms";
                     std::cout << "\n";
                     if (opts.stats && p.trace[GPUDDA::STAT_PRIMARY_RAYS] > 0)
                     {
@@ -880,8 +1294,10 @@ int main(int argc, char **argv)
     }
     if (GPUDDA::FrameProfiler::Get().DumpOnExit()) {
         GPUDDA::FrameProfiler::Get().EndFrame();
-        DumpTimeline();
+        DumpTimeline(!machineMode);
     }
+    if (agentSession) agentSession->Stop();
+    observer.Shutdown();
     if (presentSurface) cudaDestroySurfaceObject(presentSurface);
     if (presentStream) cudaStreamDestroy(presentStream);
     if (renderStream) cudaStreamDestroy(renderStream);

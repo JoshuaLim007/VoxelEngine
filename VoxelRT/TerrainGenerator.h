@@ -34,7 +34,7 @@ constexpr uint32_t BRICK_DIM      = 32;   // voxels per brick axis at LOD 0
 constexpr uint32_t SC_BRICK_DIM   = 8;    // bricks per super-chunk axis
 constexpr uint32_t SC_VOXEL_DIM   = BRICK_DIM * SC_BRICK_DIM;       // world units per SC axis
 constexpr uint32_t BRICKS_PER_SC  = SC_BRICK_DIM * SC_BRICK_DIM * SC_BRICK_DIM;
-constexpr int      MAX_LOD        = 6;    // brick dim 32 >> 4 = 2
+constexpr int      MAX_LOD        = 6;    // brick dim 32 >> lod; lod 5 is 1 voxel, lod 6 is 0
 // Cascades scale the whole grid by 2^cascade (cell = 32 * 2^cascade world units).
 constexpr int      MAX_CASCADE_SHIFT = 20;
 // Landscape size in voxels per authoring unit (all generator lengths are multiplied by it).

@@ -23,7 +23,8 @@ public:
     bool Begin(const char* name, cudaStream_t stream) {
         if (!FrameProfiler::Get().Enabled()) return false;
         if (!Ensure()) return false;
-        Resolve();
+        // Resolve once per frame from the HUD path. Doing it here queried every live
+        // event on every scope begin and showed up as render-thread time.
         int slot = -1;
         for (int i = 0; i < kSlots; ++i) if (!slots_[i].live) { slot = i; break; }
         if (slot < 0) { ++dropped_; return false; }
@@ -102,8 +103,13 @@ private:
         if (ready_) return true;
         if (failed_) return false;
         for (int i = 0; i < kSlots; ++i) {
-            if (cudaEventCreate(&slots_[i].start) != cudaSuccess ||
-                cudaEventCreate(&slots_[i].end) != cudaSuccess) {
+            if (cudaEventCreate(&slots_[i].start) != cudaSuccess) {
+                failed_ = true;
+                return false;
+            }
+            if (cudaEventCreate(&slots_[i].end) != cudaSuccess) {
+                cudaEventDestroy(slots_[i].start);
+                slots_[i].start = nullptr;
                 failed_ = true;
                 return false;
             }
@@ -125,6 +131,8 @@ struct GpuScope {
     bool active;
     GpuScope(const char* name, cudaStream_t s) : stream(s), active(GpuProfiler::Get().Begin(name, s)) {}
     ~GpuScope() { if (active) GpuProfiler::Get().End(stream); }
+    GpuScope(const GpuScope&) = delete;
+    GpuScope& operator=(const GpuScope&) = delete;
 };
 
 } // namespace GPUDDA

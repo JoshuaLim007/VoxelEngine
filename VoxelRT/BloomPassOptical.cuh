@@ -151,6 +151,8 @@ namespace GPUDDA
 
             void RebuildKernel(cudaStream_t stream);
 
+            void RebuildBlurWeights(cudaStream_t stream);
+
             void ReleaseResources() noexcept;
 
             void ApplyStandard(
@@ -181,11 +183,17 @@ namespace GPUDDA
             // Standard bloom pyramid
             // ----------------------------------------------------
 
-            float3* m_standard[kBloomMipCount]{};
-            float3* m_standardScratch[kBloomMipCount]{};
+            float4* m_standard[kBloomMipCount]{};
+            float4* m_standardScratch[kBloomMipCount]{};
 
             int m_levelWidth[kBloomMipCount]{};
             int m_levelHeight[kBloomMipCount]{};
+
+            // Unnormalized Gaussian taps, one array per mip. Rebuilt when sigma changes.
+            float* m_blurWeights[kBloomMipCount]{};
+            int m_blurRadius[kBloomMipCount]{};
+            float m_blurInvTotal[kBloomMipCount]{};
+            bool m_blurWeightsDirty = true;
 
             // ----------------------------------------------------
             // Lens dirt

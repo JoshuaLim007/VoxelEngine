@@ -108,6 +108,10 @@ public:
         if (!enabled)
             return;
 
+        std::lock_guard<std::mutex> lock(write_lock);
+        if (!enabled)
+            return;
+
         auto it = labelToLine.find(label);
 
         if (it == labelToLine.end())
@@ -129,13 +133,17 @@ public:
         if (!enabled)
             return;
 
+        std::lock_guard<std::mutex> lock(write_lock);
+        if (!enabled)
+            return;
+
         auto now = std::chrono::steady_clock::now();
 
         float elapsed =
             std::chrono::duration<float>(now - lastFlush).count();
 
         if (interval <= 0.0f || elapsed >= interval)
-            flush();
+            flushLocked();
     }
 
     /*
@@ -146,30 +154,11 @@ public:
         if (!enabled)
             return;
 
-        if (!anchored)
-            anchor();
+        std::lock_guard<std::mutex> lock(write_lock);
+        if (!enabled)
+            return;
 
-        for (size_t i = 0; i < nextLine; ++i)
-        {
-            if (!lines[i].dirty)
-                continue;
-
-            moveTo(anchorRow + static_cast<int>(i), anchorColumn);
-
-            // Clear entire terminal line.
-            std::cout << "\033[2K";
-
-            std::cout
-                << lines[i].label
-                << ": "
-                << lines[i].text;
-
-            lines[i].dirty = false;
-        }
-
-        std::cout.flush();
-
-        lastFlush = std::chrono::steady_clock::now();
+        flushLocked();
     }
 
     /*
@@ -180,6 +169,8 @@ public:
     */
     void reset()
     {
+        std::lock_guard<std::mutex> lock(write_lock);
+
         for (auto& line : lines)
         {
             line.label.clear();
@@ -280,5 +271,34 @@ private:
             << ";"
             << (column + 1)
             << "H";
+    }
+
+    // Caller holds write_lock.
+    void flushLocked()
+    {
+        if (!anchored)
+            anchor();
+
+        for (size_t i = 0; i < nextLine; ++i)
+        {
+            if (!lines[i].dirty)
+                continue;
+
+            moveTo(anchorRow + static_cast<int>(i), anchorColumn);
+
+            // Clear entire terminal line.
+            std::cout << "\033[2K";
+
+            std::cout
+                << lines[i].label
+                << ": "
+                << lines[i].text;
+
+            lines[i].dirty = false;
+        }
+
+        std::cout.flush();
+
+        lastFlush = std::chrono::steady_clock::now();
     }
 };

@@ -4,14 +4,19 @@
 // Recording never allocates and never waits on the device.  Dump() is the only
 // place that writes the timeline, and it is called from a key or at exit.
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
+#include <iterator>
 #include <set>
 #include <vector>
 
-namespace {
+namespace GPUDDA {
+namespace detail {
     class RollingMedian {
     private:
         size_t k;
@@ -83,13 +88,11 @@ namespace {
                 fn(val);
         }
     };
-}
-
-namespace GPUDDA {
+} // namespace detail
 
 class FrameProfiler {
     static constexpr size_t stutter_history_buffer_size_ = 100;
-	RollingMedian timing_median_{ stutter_history_buffer_size_ };
+	detail::RollingMedian timing_median_{ stutter_history_buffer_size_ };
 
 public:
     static constexpr int kMaxNames = 64;
@@ -414,6 +417,8 @@ struct CpuScope {
         if (active) FrameProfiler::Get().Begin(name);
     }
     ~CpuScope() { if (active) FrameProfiler::Get().End(); }
+    CpuScope(const CpuScope&) = delete;
+    CpuScope& operator=(const CpuScope&) = delete;
 };
 
 } // namespace GPUDDA

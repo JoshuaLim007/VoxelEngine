@@ -15,6 +15,13 @@
 namespace GPUDDA
 {
 
+// World grids are read-only for the duration of a trace: uploads wait for the
+// previous kernel, and the next upload waits for this one. The read-only cache
+// path avoids polluting L1 with data that neighbouring rays rarely share.
+__device__ __forceinline__ uint32_t LoadU32(const uint32_t* p) { return __ldg(p); }
+__device__ __forceinline__ uint8_t  LoadU8(const uint8_t* p) { return __ldg(p); }
+__device__ __forceinline__ int      LoadI32(const int* p) { return __ldg(p); }
+
 __device__ __host__ BitRef::operator bool() const
 {
     return (*byte >> index) & 1;
@@ -887,7 +894,7 @@ __device__ bool RaytraceCascadeImpl(int maxSteps, float3 origin, float3 ray,
         if (tcz >= lD) tcz -= lD;
 
         const uint32_t chunkIdx = GetSampleIndex(tcx, tcy, tcz, lW, lH);
-        const bool occupied = ((gridRaw[chunkIdx >> 5] >> (chunkIdx & 31)) & 1u) != 0;
+        const bool occupied = ((LoadU32(gridRaw + (chunkIdx >> 5)) >> (chunkIdx & 31)) & 1u) != 0;
 
         // Bounded walk (fallback segment): stop at the first cell entered after the limit.
         if (tLimit < FLT_INF)
@@ -910,7 +917,7 @@ __device__ bool RaytraceCascadeImpl(int maxSteps, float3 origin, float3 ray,
                 const int col = (tcx >> 3) + (tcz >> 3) * (lW >> 3);
                 if (col != failedCol)
                 {
-                    const int topW = view.col_top[col];
+                    const int topW = LoadI32(view.col_top + col);
                     const float top = topW == INT_MIN ? -1e9f : (float)(topW - view.cell_base_y);
                     const float tA = fmaxf(0.0f, fmaxf(AxisEntryTime(tmx, tdx, dx),
                                              fmaxf(AxisEntryTime(tmy, tdy, dy), AxisEntryTime(tmz, tdz, dz))));
@@ -936,7 +943,7 @@ __device__ bool RaytraceCascadeImpl(int maxSteps, float3 origin, float3 ray,
                     failedCol = col;
                 }
             }
-            const uint32_t scd = view.sc_dist[chunkIdx >> 9];
+            const uint32_t scd = LoadU8(view.sc_dist + (chunkIdx >> 9));
             if (scd & SC_NOT_RESIDENT)
             {
                 // This super-chunk has no data yet.
@@ -973,7 +980,7 @@ __device__ bool RaytraceCascadeImpl(int maxSteps, float3 origin, float3 ray,
             //    unloaded super-chunk: at least 8*(dSC-1) + 1 + the distance to the nearest face.
             // We skip d-1 EXTRA cells by actually stepping the DDA d-1 more times (so no
             // cell-coordinate desync); the standard step at the bottom advances 1 more cell.
-            int d = distField ? (int)distField[chunkIdx] : 1;
+            int d = distField ? (int)LoadU8(distField + chunkIdx) : 1;
             const int dSC = (int)(scd & 0x7Fu);
             if (dSC > 0)
             {
@@ -1007,7 +1014,7 @@ __device__ bool RaytraceCascadeImpl(int maxSteps, float3 origin, float3 ray,
         }
         else
         {
-            const uint32_t brickSlot = view.indices[chunkIdx];
+            const uint32_t brickSlot = LoadU32(view.indices + chunkIdx);
             if (brickSlot == BRICK_SOLID)
             {
                 // Uniform solid cell: nothing is stored, the ray hits where it enters.
@@ -1029,19 +1036,19 @@ __device__ bool RaytraceCascadeImpl(int maxSteps, float3 origin, float3 ray,
                 hitPos.x = (ox + tEntry * dx) * (float)factor;
                 hitPos.y = (oy + tEntry * dy) * (float)factor;
                 hitPos.z = (oz + tEntry * dz) * (float)factor;
-                hitLod = (int)view.sc_lod[chunkIdx / CELLS_PER_SC_TILE];
+                hitLod = (int)LoadU8(view.sc_lod + (chunkIdx / CELLS_PER_SC_TILE));
                 hit = true;
                 goto done;
             }
             if (brickSlot != BRICK_EMPTY)
             {
                 // A brick's voxel resolution is set by its super-chunk's LOD.
-                const int brickLod = (int)view.sc_lod[chunkIdx / CELLS_PER_SC_TILE];
+                const int brickLod = (int)LoadU8(view.sc_lod + (chunkIdx / CELLS_PER_SC_TILE));
                 const int   bd     = baseBrickDim >> brickLod;
                 const float fbd    = (float)bd;
                 const float inv_bd = 1.0f / fbd;
 
-                const uint32_t header = pool[brickSlot];
+                const uint32_t header = LoadU32(pool + brickSlot);
                 const uint32_t* brickData = pool + (size_t)brickSlot + 1;
 
                 const float invBrickDim = inv_bd;
@@ -1136,7 +1143,7 @@ __device__ bool RaytraceCascadeImpl(int maxSteps, float3 origin, float3 ray,
                     const uint32_t vi = GetSampleIndex(bx, by, bz, bd, bd);
                     const int wordIndex = (int)(vi >> 5);
                     if (wordIndex != cachedWordIndex) {
-                        cachedWord = brickData[wordIndex];
+                        cachedWord = LoadU32(brickData + wordIndex);
                         cachedWordIndex = wordIndex;
                     }
                     const bool solidVoxel = ((cachedWord >> (vi & 31)) & 1u) != 0;
@@ -1336,20 +1343,20 @@ __device__ bool VoxelSolidAt(const CascadeTable& table, int cascade, float3 u)
     const int ty = WrapCell(cy + view.cell_offset.y, dims.y);
     const int tz = WrapCell(cz + view.cell_offset.z, dims.z);
     const uint32_t idx = GetSampleIndex(tx, ty, tz, dims.x, dims.y);
-    if (((view.occupancy[idx >> 5] >> (idx & 31)) & 1u) == 0u)
+    if (((LoadU32(view.occupancy + (idx >> 5)) >> (idx & 31)) & 1u) == 0u)
         return false;
-    const uint32_t slot = view.indices[idx];
+    const uint32_t slot = LoadU32(view.indices + idx);
     if (slot == BRICK_SOLID) return true;
     if (slot == BRICK_EMPTY) return false;
 
-    const int lod = (int)view.sc_lod[idx / CELLS_PER_SC_TILE];
+    const int lod = (int)LoadU8(view.sc_lod + (idx / CELLS_PER_SC_TILE));
     const int bd = factor >> lod;
     const float inv = 1.0f / (float)(1 << lod);
     const int vx = min(max((int)floorf((u.x - (float)(cx * factor)) * inv), 0), bd - 1);
     const int vy = min(max((int)floorf((u.y - (float)(cy * factor)) * inv), 0), bd - 1);
     const int vz = min(max((int)floorf((u.z - (float)(cz * factor)) * inv), 0), bd - 1);
     const uint32_t vi = GetSampleIndex(vx, vy, vz, bd, bd);
-    return ((table.pool[(size_t)slot + 1 + (vi >> 5)] >> (vi & 31)) & 1u) != 0u;
+    return ((LoadU32(table.pool + (size_t)slot + 1 + (vi >> 5)) >> (vi & 31)) & 1u) != 0u;
 }
 
 __device__ void VoxelCentre(const CascadeTable& table, int cascade, int lod, float3 hitRel,
@@ -1402,11 +1409,11 @@ __device__ int SampleResidentOccupancy(const CascadeTable& table, int cascade, f
     const int tz = WrapCell(cz + view.cell_offset.z, dims.z);
     const uint32_t idx = GetSampleIndex(tx, ty, tz, dims.x, dims.y);
     const uint32_t sc = idx / CELLS_PER_SC_TILE;
-    if (view.sc_dist[sc] & SC_NOT_RESIDENT) return -2;
-    const int lod = (int)view.sc_lod[sc];
+    if (LoadU8(view.sc_dist + sc) & SC_NOT_RESIDENT) return -2;
+    const int lod = (int)LoadU8(view.sc_lod + sc);
     if (outLod) *outLod = lod;
-    if (((view.occupancy[idx >> 5] >> (idx & 31)) & 1u) == 0u) return 0;
-    const uint32_t slot = view.indices[idx];
+    if (((LoadU32(view.occupancy + (idx >> 5)) >> (idx & 31)) & 1u) == 0u) return 0;
+    const uint32_t slot = LoadU32(view.indices + idx);
     if (slot == BRICK_SOLID) return 1;
     if (slot == BRICK_EMPTY) return 0;
 
@@ -1416,7 +1423,7 @@ __device__ int SampleResidentOccupancy(const CascadeTable& table, int cascade, f
     const int vy = min(max((int)floorf((u.y - (float)(cy * factor)) * inv), 0), bd - 1);
     const int vz = min(max((int)floorf((u.z - (float)(cz * factor)) * inv), 0), bd - 1);
     const uint32_t vi = GetSampleIndex(vx, vy, vz, bd, bd);
-    return (int)((table.pool[(size_t)slot + 1 + (vi >> 5)] >> (vi & 31)) & 1u);
+    return (int)((LoadU32(table.pool + (size_t)slot + 1 + (vi >> 5)) >> (vi & 31)) & 1u);
 }
 
 // Point `u` of `cascade` expressed in `dst`'s grid.  Both origins are the camera, so the scale

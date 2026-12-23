@@ -80,7 +80,12 @@ ChunkStreamingManager::~ChunkStreamingManager() {
     cudaDeviceSynchronize();
     if (copy_stream_) cudaStreamDestroy(copy_stream_);
     if (pinned_copies_done_) cudaEventDestroy(pinned_copies_done_);
-    if (pin_staging_) cudaFreeHost(pin_staging_);
+    for (int i = 0; i < 2; ++i) {
+        if (dma_done_[i]) cudaEventDestroy(dma_done_[i]);
+        if (dma_staging_[i]) cudaFreeHost(dma_staging_[i]);
+    }
+    if (pin_staging_ && pin_staging_ != dma_staging_[0] && pin_staging_ != dma_staging_[1])
+        cudaFreeHost(pin_staging_);
     if (d_pool_) { cudaFree(d_pool_); d_pool_ = nullptr; }
     for (Cascade& c : cascades_) FreeCascade(c);
 }
@@ -101,6 +106,18 @@ void ChunkStreamingManager::FreeCascade(Cascade& c) {
     if (c.pin_sc_dist)    cudaFreeHost(c.pin_sc_dist);
     if (c.d_col_top)      cudaFree(c.d_col_top);
     if (c.pin_col_top)    cudaFreeHost(c.pin_col_top);
+    for (int i = 0; i < 2; ++i) {
+        if (c.dma_cell_index[i]) cudaFreeHost(c.dma_cell_index[i]);
+        if (c.dma_lr_bits[i])    cudaFreeHost(c.dma_lr_bits[i]);
+        if (c.dma_sc_lod[i])     cudaFreeHost(c.dma_sc_lod[i]);
+        if (c.dma_sc_dist[i])    cudaFreeHost(c.dma_sc_dist[i]);
+        if (c.dma_col_top[i])    cudaFreeHost(c.dma_col_top[i]);
+        c.dma_cell_index[i] = nullptr;
+        c.dma_lr_bits[i] = nullptr;
+        c.dma_sc_lod[i] = nullptr;
+        c.dma_sc_dist[i] = nullptr;
+        c.dma_col_top[i] = nullptr;
+    }
     c.d_col_top = nullptr; c.pin_col_top = nullptr;
     c.d_cell_index = nullptr; c.d_sc_lod = nullptr; c.d_sc_dist = nullptr; c.d_dist_field = nullptr; c.d_lowres_bits = nullptr;
     c.pin_cell_index = nullptr; c.pin_dist_field = nullptr; c.pin_dist_alt = nullptr; c.pin_lr_bits = nullptr; c.pin_sc_lod = nullptr; c.pin_sc_dist = nullptr;
@@ -128,6 +145,13 @@ bool ChunkStreamingManager::AllocateCascade(Cascade& c) {
     const size_t col_bytes = static_cast<size_t>(WORLD_SC_X) * WORLD_SC_Z * sizeof(int32_t);
     ok = ok && cudaMalloc(reinterpret_cast<void**>(&c.d_col_top), col_bytes) == cudaSuccess;
     ok = ok && cudaMallocHost(reinterpret_cast<void**>(&c.pin_col_top), col_bytes) == cudaSuccess;
+    for (int i = 0; i < 2 && ok; ++i) {
+        ok = cudaMallocHost(reinterpret_cast<void**>(&c.dma_cell_index[i]), indices_bytes) == cudaSuccess;
+        ok = ok && cudaMallocHost(reinterpret_cast<void**>(&c.dma_lr_bits[i]), lr_bits_bytes) == cudaSuccess;
+        ok = ok && cudaMallocHost(reinterpret_cast<void**>(&c.dma_sc_lod[i]), SC_TOTAL) == cudaSuccess;
+        ok = ok && cudaMallocHost(reinterpret_cast<void**>(&c.dma_sc_dist[i]), SC_TOTAL) == cudaSuccess;
+        ok = ok && cudaMallocHost(reinterpret_cast<void**>(&c.dma_col_top[i]), col_bytes) == cudaSuccess;
+    }
     if (!ok) {
         cudaGetLastError();
         FreeCascade(c);
@@ -254,7 +278,13 @@ void ChunkStreamingManager::RebuildColumnTops() {
             }
         }
         c.content_top = contentTop;
-        cudaMemcpyAsync(c.d_col_top, c.pin_col_top, static_cast<size_t>(WORLD_SC_X) * WORLD_SC_Z * sizeof(int32_t),
+        const int32_t* col_src = c.pin_col_top;
+        if (dma_ready_) {
+            std::memcpy(c.dma_col_top[dma_slot_], c.pin_col_top,
+                        static_cast<size_t>(WORLD_SC_X) * WORLD_SC_Z * sizeof(int32_t));
+            col_src = c.dma_col_top[dma_slot_];
+        }
+        cudaMemcpyAsync(c.d_col_top, col_src, static_cast<size_t>(WORLD_SC_X) * WORLD_SC_Z * sizeof(int32_t),
                         cudaMemcpyHostToDevice, copy_stream_);
         frame_profile_.upload_bytes += static_cast<uint64_t>(WORLD_SC_X) * WORLD_SC_Z * sizeof(int32_t);
     }
@@ -314,6 +344,23 @@ void ChunkStreamingManager::Init(uint32_t cascade_count) {    cascade_count = st
         cudaGetLastError();
         pin_staging_ = nullptr;   // fall back to synchronous pool copies
     }
+    dma_ready_ = pin_staging_ != nullptr;
+    for (int i = 0; i < 2 && dma_ready_; ++i) {
+        if (cudaMallocHost(reinterpret_cast<void**>(&dma_staging_[i]), static_cast<size_t>(STAGING_WORDS) * sizeof(uint32_t)) != cudaSuccess ||
+            cudaEventCreateWithFlags(&dma_done_[i], cudaEventDisableTiming) != cudaSuccess) {
+            cudaGetLastError();
+            dma_ready_ = false;
+        }
+    }
+    if (dma_ready_) {
+        cudaFreeHost(pin_staging_);
+        pin_staging_ = dma_staging_[dma_slot_];
+    } else {
+        for (int i = 0; i < 2; ++i) {
+            if (dma_staging_[i]) { cudaFreeHost(dma_staging_[i]); dma_staging_[i] = nullptr; }
+            if (dma_done_[i]) { cudaEventDestroy(dma_done_[i]); dma_done_[i] = nullptr; }
+        }
+    }
     cascade_count = allocated;
 
     // Worker threads: leave cores for render thread + DF thread
@@ -325,7 +372,7 @@ void ChunkStreamingManager::Init(uint32_t cascade_count) {    cascade_count = st
     }
     df_thread_ = std::thread(&ChunkStreamingManager::DFThread, this);
 
-    std::cout << "[Streaming] Initialized: " << nw << " workers, " << cascade_count << " cascades, window "
+    std::cerr << "[Streaming] Initialized: " << nw << " workers, " << cascade_count << " cascades, window "
               << WORLD_SC_X << "x" << WORLD_SC_Y << "x" << WORLD_SC_Z << " SC ("
               << LR_DIM_X << "x" << LR_DIM_Y << "x" << LR_DIM_Z << " cells), pool "
               << (static_cast<uint64_t>(pool_words_) * 4 / (1024 * 1024)) << " MB, view distance "
@@ -536,7 +583,39 @@ void ChunkStreamingManager::CommitDeferredPins() {
     }
 }
 
+void ChunkStreamingManager::ReleaseDmaSlot() {
+    for (int i = 0; i < 2; ++i) {
+        if (!dma_busy_[i]) continue;
+        const cudaError_t q = cudaEventQuery(dma_done_[i]);
+        if (q == cudaErrorNotReady) { cudaGetLastError(); continue; }
+        dma_busy_[i] = false;
+    }
+    if (!dma_busy_[0] && !dma_busy_[1]) {
+        pinned_copy_pending_ = false;
+        std::lock_guard<std::mutex> lk(df_mutex_);
+        for (Cascade& c : cascades_) c.df_inflight = -1;
+    }
+}
+
+void ChunkStreamingManager::EnsureDmaSlotFree() {
+    if (!dma_ready_) {
+        WaitForPinnedCopies();
+        return;
+    }
+    ReleaseDmaSlot();
+    if (!dma_busy_[dma_slot_]) return;
+    cudaEventSynchronize(dma_done_[dma_slot_]);
+    dma_busy_[dma_slot_] = false;
+    ReleaseDmaSlot();
+}
+
 void ChunkStreamingManager::WaitForPinnedCopies() {
+    if (dma_ready_) {
+        // DMA reads the staging slot, not the CPU working grids. Only stall if both slots
+        // are still in flight, which means this frame would otherwise reuse a live buffer.
+        EnsureDmaSlotFree();
+        return;
+    }
     if (!pinned_copy_pending_) return;
     // Only the copies out of the pinned buffers must be done before they are rewritten: waiting on
     // an event recorded right after them (not on the whole stream) lets the CPU work of the next frame
@@ -854,12 +933,13 @@ void ChunkStreamingManager::UpdateCamera(double cam_x, double cam_y, double cam_
     frame_profile_.queue_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - queue0).count();
     build_queue_cv_.notify_all();
 
-    // Planning above does not touch pinned grids. Wait here, after it has overlapped the previous
-    // DMA, then publish the eviction clears those copies were still reading.
+    // Planning above does not touch pinned grids. With DMA slots the CPU working copy can be
+    // updated immediately; the wait stays only for the single-buffer fallback.
     const auto wait0 = std::chrono::steady_clock::now();
     {
         CpuScope waitScope("stream.wait");
-        WaitForPinnedCopies();
+        if (!dma_ready_) WaitForPinnedCopies();
+        else ReleaseDmaSlot();
     }
     frame_profile_.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wait0).count();
     bool pinWork = !pending_pin_clears_.empty();
@@ -878,7 +958,8 @@ bool ChunkStreamingManager::FlushUploads() {
     const auto wait0 = std::chrono::steady_clock::now();
     {
         CpuScope waitScope("stream.wait");
-        WaitForPinnedCopies();
+        if (dma_ready_) EnsureDmaSlotFree();
+        else WaitForPinnedCopies();
     }
     frame_profile_.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wait0).count();
 
@@ -953,7 +1034,7 @@ bool ChunkStreamingManager::FlushUploads() {
 // ============================================================
 void ChunkStreamingManager::WaitForInitialChunks(double cam_x, double cam_y, double cam_z,
                                                   int radius_sc, double timeout_seconds) {
-    std::cout << "[Streaming] Waiting for chunks within " << radius_sc << " SC of the camera...\n";
+    std::cerr << "[Streaming] Waiting for chunks within " << radius_sc << " SC of the camera...\n";
     const auto t0 = std::chrono::steady_clock::now();
     const Cascade& c0 = cascades_[0];
     while (true) {
@@ -973,13 +1054,13 @@ void ChunkStreamingManager::WaitForInitialChunks(double cam_x, double cam_y, dou
                 }
         if (ready) break;
         if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > timeout_seconds) {
-            std::cout << "[Streaming] Initial chunk wait timed out\n";
+            std::cerr << "[Streaming] Initial chunk wait timed out\n";
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(4));
     }
     const StreamingStats st = GetStats();
-    std::cout << "[Streaming] " << st.loaded << " chunks loaded.\n";
+    std::cerr << "[Streaming] " << st.loaded << " chunks loaded.\n";
 }
 
 // ============================================================
@@ -1027,24 +1108,55 @@ CascadeTable ChunkStreamingManager::BuildCascadeTable(double cam_x, double cam_y
     return table;
 }
 
+void ChunkStreamingManager::NoteSlotLoaded(const Cascade& c, const Slot& s) {
+    ++stat_loaded_;
+    if (s.lod < 5) ++stat_lod_[s.lod];
+    if (c.index >= 0 && static_cast<uint32_t>(c.index) < MAX_CASCADES) ++stat_cascade_[c.index];
+    stat_data_bricks_ += s.data_bricks;
+    stat_solid_bricks_ += s.solid_bricks;
+}
+
+void ChunkStreamingManager::NoteSlotUnloaded(const Cascade& c, const Slot& s) {
+    if (stat_loaded_ > 0) --stat_loaded_;
+    if (s.lod < 5 && stat_lod_[s.lod] > 0) --stat_lod_[s.lod];
+    if (c.index >= 0 && static_cast<uint32_t>(c.index) < MAX_CASCADES && stat_cascade_[c.index] > 0)
+        --stat_cascade_[c.index];
+    stat_data_bricks_ -= std::min(stat_data_bricks_, s.data_bricks);
+    stat_solid_bricks_ -= std::min(stat_solid_bricks_, s.solid_bricks);
+}
+
+void ChunkStreamingManager::NoteStarved(int cascade, uint32_t phys) {
+    for (const StarvedSlot& e : starved_slots_)
+        if (e.cascade == cascade && e.phys == phys) return;
+    starved_slots_.push_back(StarvedSlot{ cascade, phys });
+}
+
 StreamingStats ChunkStreamingManager::GetStats() const {
     StreamingStats st;
     st.cascades = static_cast<uint32_t>(cascades_.size());
     st.total_chunks = st.cascades * SC_TOTAL;
     st.distance_field_valid = true;
+    st.loaded = stat_loaded_;
+    for (int i = 0; i < 5; ++i) st.loaded_per_lod[i] = stat_lod_[i];
+    for (uint32_t i = 0; i < st.cascades && i < MAX_CASCADES; ++i) st.loaded_per_cascade[i] = stat_cascade_[i];
+    st.data_bricks = stat_data_bricks_;
+    st.solid_bricks = stat_solid_bricks_;
     for (const Cascade& c : cascades_) {
-        for (const Slot& s : c.slots) {
-            if (!s.loaded) {
-                if (s.retry_frame > frame_) ++st.starved;
-                continue;
-            }
-            ++st.loaded;
-            ++st.loaded_per_lod[s.lod];
-            ++st.loaded_per_cascade[c.index];
-            st.data_bricks += s.data_bricks;
-            st.solid_bricks += s.solid_bricks;
-        }
         if (c.df_all_ones) st.distance_field_valid = false;
+    }
+    // Starved slots are rare. Walk only the slots that were refused, and drop entries
+    // whose back-off has expired, instead of scanning every cascade window.
+    {
+        size_t keep = 0;
+        for (const StarvedSlot& e : starved_slots_) {
+            if (e.cascade < 0 || static_cast<size_t>(e.cascade) >= cascades_.size()) continue;
+            const Slot& s = cascades_[static_cast<size_t>(e.cascade)].slots[e.phys];
+            if (!s.loaded && s.retry_frame > frame_) {
+                starved_slots_[keep++] = e;
+                ++st.starved;
+            }
+        }
+        starved_slots_.resize(keep);
     }
     st.in_flight = static_cast<uint32_t>(in_flight_.size());
     {
@@ -1273,6 +1385,7 @@ void ChunkStreamingManager::IntegrateResult(ChunkBuildResult& result) {
         if (!ok) {
             s->fail_count = std::min(s->fail_count + 1u, 5u);
             s->retry_frame = frame_ + (30ull << s->fail_count);
+            NoteStarved(c.index, phys);
             ++pressure_events_;
             // A refinement that does not fit leaves the existing (valid) data in place; anything
             // else is left unloaded and retried after an exponential back-off.
@@ -1347,6 +1460,7 @@ void ChunkStreamingManager::IntegrateResult(ChunkBuildResult& result) {
     if (!was_loaded || c.sc_nonempty[phys] != nonempty) c.sc_dist_dirty = true;
     c.sc_nonempty[phys] = nonempty;
 
+    if (swap) NoteSlotUnloaded(c, *s);
     s->key = key;
     s->loaded = true;
     s->lod = result.lod;
@@ -1357,6 +1471,7 @@ void ChunkStreamingManager::IntegrateResult(ChunkBuildResult& result) {
     s->solid_bricks = d.solid_bricks;
     s->distance = dist;
     s->retry_frame = 0;
+    NoteSlotLoaded(c, *s);
     s->fail_count = 0;
     s->provisional = result.bootstrap;
     // A stand-in must be refined: make sure its cascade is rescanned even if the camera is still.
@@ -1384,6 +1499,7 @@ void ChunkStreamingManager::EvictSlots(Cascade& c, const uint32_t* phys, uint32_
     for (uint32_t n = 0; n < count; ++n) {
         Slot& s = c.slots[phys[n]];
         if (!s.loaded) continue;
+        NoteSlotUnloaded(c, s);
         FreeBlocks(s);
         s.loaded = false;
         s.provisional = false;
@@ -1409,18 +1525,11 @@ void ChunkStreamingManager::EvictSlots(Cascade& c, const uint32_t* phys, uint32_
         }
     }
 
-    // One copy of the whole grid is cheaper than hundreds of tile copies.
-    // A full-grid upload is only safe when the pinned grid matches the device outside the
-    // dirty tiles.  After a bulk reset it does not: untouched tiles still hold the old world.
-    if (freed > SC_TOTAL / 4 && !c.host_grid_stale) {
-        c.gpu_full_dirty = true;
-        c.dirty_list.clear();
-        std::fill(c.sc_dirty.begin(), c.sc_dirty.end(), 0);
-    } else if (!c.gpu_full_dirty) {
-        for (uint32_t n = 0; n < count; ++n) {
-            const uint32_t p = phys[n];
-            if (!c.sc_dirty[p]) { c.sc_dirty[p] = 1; c.dirty_list.push_back(p); }
-        }
+    // Always mark evicted tiles dirty. UploadGPUState copies those tiles, or the whole
+    // grid only when nearly every slot changed and the pinned image is current.
+    for (uint32_t n = 0; n < count; ++n) {
+        const uint32_t p = phys[n];
+        if (!c.sc_dirty[p]) { c.sc_dirty[p] = 1; c.dirty_list.push_back(p); }
     }
     c.sc_dist_dirty = true;
     c.col_tops_dirty = true;
@@ -1434,6 +1543,7 @@ void ChunkStreamingManager::BulkResetCascade(Cascade& c) {
     freed_scratch_.clear();
     for (Slot& s : c.slots) {
         if (!s.loaded) continue;
+        NoteSlotUnloaded(c, s);
         for (uint8_t i = 0; i < s.nblocks; ++i) freed_scratch_.push_back(s.blocks[i]);
         pool_used_words_ -= s.words;
         s.nblocks = 0;
@@ -1537,14 +1647,27 @@ void ChunkStreamingManager::UploadGPUState() {
                    static_cast<float>(fp.NowUs() - fieldStart), 1, false);
         }
 
-        if (c.gpu_full_dirty || !c.dirty_list.empty()) {
+        if (!c.dirty_list.empty()) {
         CpuScope gridScope("stream.upload.grid");
-        if (c.gpu_full_dirty) {
-            cudaMemcpyAsync(c.d_cell_index, c.pin_cell_index, static_cast<size_t>(LR_TOTAL) * sizeof(uint32_t),
+        if (!c.host_grid_stale && c.dirty_list.size() * 8u >= SC_TOTAL * 7u) {
+            // Almost every slot changed: one grid copy beats thousands of tile copies, and the
+            // extra bytes are only the few tiles that stayed clean.
+            const uint32_t* cell_src = c.pin_cell_index;
+            const uint32_t* bits_src = c.pin_lr_bits;
+            const uint8_t* lod_src = c.pin_sc_lod;
+            if (dma_ready_) {
+                std::memcpy(c.dma_cell_index[dma_slot_], c.pin_cell_index, static_cast<size_t>(LR_TOTAL) * sizeof(uint32_t));
+                std::memcpy(c.dma_lr_bits[dma_slot_], c.pin_lr_bits, static_cast<size_t>(lr_words_) * sizeof(uint32_t));
+                std::memcpy(c.dma_sc_lod[dma_slot_], c.pin_sc_lod, SC_TOTAL);
+                cell_src = c.dma_cell_index[dma_slot_];
+                bits_src = c.dma_lr_bits[dma_slot_];
+                lod_src = c.dma_sc_lod[dma_slot_];
+            }
+            cudaMemcpyAsync(c.d_cell_index, cell_src, static_cast<size_t>(LR_TOTAL) * sizeof(uint32_t),
                             cudaMemcpyHostToDevice, copy_stream_);
-            cudaMemcpyAsync(c.d_lowres_bits, c.pin_lr_bits, static_cast<size_t>(lr_words_) * sizeof(uint32_t),
+            cudaMemcpyAsync(c.d_lowres_bits, bits_src, static_cast<size_t>(lr_words_) * sizeof(uint32_t),
                             cudaMemcpyHostToDevice, copy_stream_);
-            cudaMemcpyAsync(c.d_sc_lod, c.pin_sc_lod, SC_TOTAL, cudaMemcpyHostToDevice, copy_stream_);
+            cudaMemcpyAsync(c.d_sc_lod, lod_src, SC_TOTAL, cudaMemcpyHostToDevice, copy_stream_);
             frame_profile_.upload_bytes += static_cast<uint64_t>(LR_TOTAL) * sizeof(uint32_t)
                 + static_cast<uint64_t>(lr_words_) * sizeof(uint32_t) + SC_TOTAL;
             std::fill(c.sc_dirty.begin(), c.sc_dirty.end(), 0);
@@ -1569,19 +1692,34 @@ void ChunkStreamingManager::UploadGPUState() {
                 }
                 const uint32_t first = c.dirty_list[i];
                 const uint32_t count = c.dirty_list[j] - first + 1;
+                const uint32_t* cell_src = c.pin_cell_index + static_cast<size_t>(first) * BRICKS_PER_SC;
+                const uint32_t* bits_src = c.pin_lr_bits + static_cast<size_t>(first) * (BRICKS_PER_SC / 32);
+                if (dma_ready_) {
+                    uint32_t* cell_dst = c.dma_cell_index[dma_slot_] + static_cast<size_t>(first) * BRICKS_PER_SC;
+                    uint32_t* bits_dst = c.dma_lr_bits[dma_slot_] + static_cast<size_t>(first) * (BRICKS_PER_SC / 32);
+                    std::memcpy(cell_dst, cell_src, static_cast<size_t>(count) * BRICKS_PER_SC * sizeof(uint32_t));
+                    std::memcpy(bits_dst, bits_src, static_cast<size_t>(count) * (BRICKS_PER_SC / 32) * sizeof(uint32_t));
+                    cell_src = cell_dst;
+                    bits_src = bits_dst;
+                }
                 cudaMemcpyAsync(c.d_cell_index + static_cast<size_t>(first) * BRICKS_PER_SC,
-                                c.pin_cell_index + static_cast<size_t>(first) * BRICKS_PER_SC,
+                                cell_src,
                                 static_cast<size_t>(count) * BRICKS_PER_SC * sizeof(uint32_t),
                                 cudaMemcpyHostToDevice, copy_stream_);
                 cudaMemcpyAsync(c.d_lowres_bits + static_cast<size_t>(first) * (BRICKS_PER_SC / 32),
-                                c.pin_lr_bits + static_cast<size_t>(first) * (BRICKS_PER_SC / 32),
+                                bits_src,
                                 static_cast<size_t>(count) * (BRICKS_PER_SC / 32) * sizeof(uint32_t),
                                 cudaMemcpyHostToDevice, copy_stream_);
                 frame_profile_.upload_bytes += static_cast<uint64_t>(count) * BRICKS_PER_SC * sizeof(uint32_t)
                     + static_cast<uint64_t>(count) * (BRICKS_PER_SC / 32) * sizeof(uint32_t);
                 i = j + 1;
             }
-            cudaMemcpyAsync(c.d_sc_lod, c.pin_sc_lod, SC_TOTAL, cudaMemcpyHostToDevice, copy_stream_);
+            const uint8_t* lod_src = c.pin_sc_lod;
+            if (dma_ready_) {
+                std::memcpy(c.dma_sc_lod[dma_slot_], c.pin_sc_lod, SC_TOTAL);
+                lod_src = c.dma_sc_lod[dma_slot_];
+            }
+            cudaMemcpyAsync(c.d_sc_lod, lod_src, SC_TOTAL, cudaMemcpyHostToDevice, copy_stream_);
             frame_profile_.upload_bytes += SC_TOTAL;
             for (uint32_t phys : c.dirty_list) c.sc_dirty[phys] = 0;
             c.dirty_list.clear();
@@ -1589,7 +1727,12 @@ void ChunkStreamingManager::UploadGPUState() {
         }
         }
         if (c.sc_dist_dirty) {
-            cudaMemcpyAsync(c.d_sc_dist, c.pin_sc_dist, SC_TOTAL, cudaMemcpyHostToDevice, copy_stream_);
+            const uint8_t* dist_src = c.pin_sc_dist;
+            if (dma_ready_) {
+                std::memcpy(c.dma_sc_dist[dma_slot_], c.pin_sc_dist, SC_TOTAL);
+                dist_src = c.dma_sc_dist[dma_slot_];
+            }
+            cudaMemcpyAsync(c.d_sc_dist, dist_src, SC_TOTAL, cudaMemcpyHostToDevice, copy_stream_);
             c.sc_dist_dirty = false;
             frame_profile_.upload_bytes += SC_TOTAL;
             any = true;
@@ -1598,6 +1741,13 @@ void ChunkStreamingManager::UploadGPUState() {
     if (any) {
         cudaEventRecord(pinned_copies_done_, copy_stream_);
         pinned_copy_pending_ = true;
+        if (dma_ready_) {
+            cudaEventRecord(dma_done_[dma_slot_], copy_stream_);
+            dma_busy_[dma_slot_] = true;
+            dma_slot_ ^= 1;
+            pin_staging_ = dma_staging_[dma_slot_];
+            staging_used_ = 0;
+        }
     }
 }
 
@@ -1654,31 +1804,41 @@ void ChunkStreamingManager::DFThread() {
             occ_mutex_.unlock();
         }
 
-        BuildDF(occ_snap, loaded_snap, new_df);
-
-        // Publish only if nothing unsafe happened meanwhile; otherwise the tracer
-        // could skip through cells that this snapshot saw as empty.  The byte copy into the
-        // pinned buffer runs here, off the render thread.  The render thread only queues the DMA.
+        // Write straight into the pinned DMA buffer when it is free, so the rebuilt field is
+        // not copied a second time on the host.  The render thread only queues the DMA.
         int buf = -1;
+        uint8_t* dst = nullptr;
         {
             std::lock_guard<std::mutex> lk(df_mutex_);
             if (df_shutdown_.load(std::memory_order_relaxed)) break;
             if (target->df_epoch != epoch) continue;
             buf = target->df_write;
-            if (buf == target->df_inflight || target->pin_df[buf] == nullptr) {
-                target->df_result.swap(new_df);
-                target->df_result_ready = true;
+            if (buf != target->df_inflight && target->pin_df[buf] != nullptr)
+                dst = target->pin_df[buf];
+            else
                 buf = -1;
-            }
         }
-        if (buf < 0) continue;
-        std::memcpy(target->pin_df[buf], new_df.data(), LR_TOTAL);
+        if (!dst) {
+            if (new_df.size() != LR_TOTAL) new_df.resize(LR_TOTAL);
+            dst = new_df.data();
+        }
+        BuildDF(occ_snap, loaded_snap, dst);
+
         std::lock_guard<std::mutex> lk(df_mutex_);
         if (df_shutdown_.load(std::memory_order_relaxed)) break;
-        if (target->df_epoch == epoch && target->df_inflight != buf) {
-            target->df_ready = buf;
-            target->df_write = buf ^ 1;
-            target->df_result_ready = false;
+        if (target->df_epoch != epoch) continue;
+        if (buf >= 0 && target->pin_df[buf] == dst) {
+            if (target->df_inflight != buf) {
+                target->df_ready = buf;
+                target->df_write = buf ^ 1;
+                target->df_result_ready = false;
+            } else {
+                target->df_rebuild_requested = true;
+                df_cv_.notify_one();
+            }
+        } else {
+            target->df_result.swap(new_df);
+            target->df_result_ready = true;
         }
     }
 }
@@ -1695,7 +1855,7 @@ void ChunkStreamingManager::DFThread() {
 void ChunkStreamingManager::BuildDF(
     const std::vector<uint8_t>& occ,
     const std::vector<uint8_t>& loaded,
-    std::vector<uint8_t>&       out)
+    uint8_t*                    out)
 {
     constexpr int LX = static_cast<int>(LR_DIM_X);
     constexpr int LY = static_cast<int>(LR_DIM_Y);
@@ -1776,7 +1936,6 @@ void ChunkStreamingManager::BuildDF(
         }
     }
 
-    out.resize(LR_TOTAL);
     for (uint32_t t = 0; t < SC_TOTAL; ++t) {
         const int sx = static_cast<int>(t % WORLD_SC_X) * static_cast<int>(SC_BRICK_DIM);
         const int sy = static_cast<int>((t / WORLD_SC_X) % WORLD_SC_Y) * static_cast<int>(SC_BRICK_DIM);

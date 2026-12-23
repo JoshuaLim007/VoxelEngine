@@ -7,11 +7,11 @@ class VirtualMap final {
 	std::array<int, Dim> anchor{};
 
 public:
-	VirtualMap(std::array<int, Dim> dimensions) : dimensions(dimensions) {
+	explicit VirtualMap(std::array<int, Dim> dims) : dimensions(dims) {
 	}
 
-	void SetAnchor(std::array<int, Dim> anchor) {
-		this->anchor = anchor;
+	void SetAnchor(std::array<int, Dim> newAnchor) {
+		anchor = newAnchor;
 	}
 
 	std::array<int, Dim> GetPhysicalSlot(std::array<int, Dim> targetVirtualSlot) const {
