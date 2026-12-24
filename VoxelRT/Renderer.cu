@@ -238,15 +238,11 @@ __device__ float miePhase(float mu)
 		(4.0f * 3.14159265f * denom);
 }
 
-__device__ float3 skyColor(float3 rayDir)
+__device__ float3 skyColorPrepared(float3 rayDir, float3 sunDir, float rayleighDensity, float mieDensity)
 {
 	constexpr float PI = 3.14159265f;
 
-	const float cameraAltitude = 50.0f;
-
 	rayDir = normalize(rayDir);
-
-	const float3 sunDir = normalize(g_env.LightDirection);
 
 	// ------------------------------------------------
 	// 1. Atmospheric path length
@@ -272,12 +268,6 @@ __device__ float3 skyColor(float3 rayDir)
 	// ------------------------------------------------
 	// 2. Atmospheric density
 	// ------------------------------------------------
-
-	const float rayleighDensity =
-		expf(-cameraAltitude / kRayleighScaleHeight);
-
-	const float mieDensity =
-		expf(-cameraAltitude / kMieScaleHeight);
 
 	const float rayleighPath =
 		kRayleighScaleHeight * airMass * rayleighDensity;
@@ -387,11 +377,20 @@ __device__ float3 skyColor(float3 rayDir)
 	return sky;
 }
 
+__device__ float3 skyColor(float3 rayDir)
+{
+	const float cameraAltitude = 50.0f;
+	return skyColorPrepared(
+		rayDir,
+		normalize(g_env.LightDirection),
+		expf(-cameraAltitude / kRayleighScaleHeight),
+		expf(-cameraAltitude / kMieScaleHeight));
+}
+
 __device__ float smooth01(float a, float b, float v);
 
-__device__ float3 sunDisk(float3 rayDir)
+__device__ float3 sunDisk(float3 rayDir, float3 sunDir)
 {
-	const float3 sunDir = normalize(g_env.LightDirection);
 	rayDir = normalize(rayDir);
 
 	const float mu = fminf(fmaxf(dot(rayDir, sunDir), -1.0f), 1.0f);
@@ -599,20 +598,16 @@ constexpr float kMieStrength = 0.85f;
 __device__ float heightFog(
 	double camY,
 	float surfaceY,
-	float dist)
+	float dist,
+	float density)
 {
 	const float worldScale = Terrain::WORLD_SCALE;
 
 	// Convert world coordinates to metres.
-	const float camHeight = (float)camY * worldScale;
 	const float deltaHeight = (surfaceY - (float)camY) * worldScale;
 	const float distance = dist * worldScale;
 
 	const float H = kFogScaleHeightMetres;
-
-	// Density at camera altitude.
-	const float density =
-		kFogDensityPerMetre * expf(-camHeight / H);
 
 	// Average density along the ray, accounting for
 	// exponential atmospheric density variation.
@@ -639,12 +634,10 @@ __device__ float heightFog(
 __device__ float3 heightFogTransmittance(
 	double camY,
 	float surfaceY,
-	float dist)
+	float dist,
+	float density)
 {
 	const float worldScale = Terrain::WORLD_SCALE;
-
-	const float cameraHeight =
-		(float)camY * worldScale;
 
 	const float deltaHeight =
 		(surfaceY - (float)camY) * worldScale;
@@ -656,10 +649,6 @@ __device__ float3 heightFogTransmittance(
 		return make_float3(1.0f);
 
 	const float H = kFogScaleHeightMetres;
-
-	const float density =
-		kFogDensityPerMetre *
-		expf(-fmaxf(cameraHeight, 0.0f) / H);
 
 	const float x = deltaHeight / H;
 
@@ -688,14 +677,13 @@ __device__ float3 atmosphericInScattering(
 	float3 rayDir,
 	double camY,
 	float surfaceY,
-	float dist)
+	float dist,
+	float3 sunDir,
+	float sunAirMass)
 {
 	constexpr int SAMPLE_COUNT = 24;
 
 	rayDir = normalize(rayDir);
-
-	const float3 sunDir =
-		normalize(g_env.LightDirection);
 
 	const float worldScale = Terrain::WORLD_SCALE;
 
@@ -743,18 +731,24 @@ __device__ float3 atmosphericInScattering(
 	const float3 scatteringSource =
 		rayleighSource + mieSource;
 
-	// Approximate direct sunlight air mass.
-	const float sunAirMass =
-		fminf(
-			1.0f / fmaxf(sunDir.y, 0.05f),
-			20.0f
-		);
-
 	float opticalDepth = 0.0f;
 
 	float3 inscattering =
 		make_float3(0.0f);
 
+	// Density is exponential in altitude. While the ray stays above sea level, each
+	// midpoint density is the previous one times a constant step, which matches the
+	// per-sample exponential. A ray that crosses sea level keeps the clamped exponential.
+	const bool densityRamp = cameraHeight >= 0.0f && (cameraHeight + deltaHeight) >= 0.0f;
+	float densityCursor = 0.0f;
+	float densityStep = 1.0f;
+	if (densityRamp)
+	{
+		densityCursor = expf(-(cameraHeight + deltaHeight * (0.5f / SAMPLE_COUNT)) / H);
+		densityStep = expf(-(deltaHeight / SAMPLE_COUNT) / H);
+	}
+
+	#pragma unroll
 	for (int i = 0; i < SAMPLE_COUNT; ++i)
 	{
 		const float t =
@@ -763,8 +757,11 @@ __device__ float3 atmosphericInScattering(
 		const float altitude =
 			cameraHeight + deltaHeight * t;
 
-		const float density =
-			expf(-fmaxf(altitude, 0.0f) / H);
+		const float density = densityRamp
+			? densityCursor
+			: expf(-fmaxf(altitude, 0.0f) / H);
+		if (densityRamp)
+			densityCursor *= densityStep;
 
 		const float localExtinction =
 			kFogDensityPerMetre * density;
@@ -878,7 +875,7 @@ __device__ float3 terrainAlbedo(float altM, float3 normal, float patchSmall, flo
 // Colour of a voxel: depends only on the voxel (absolute grid cell (ix, iy, iz) of edge vs, smoothed
 // normal), never on where inside it or on which face the ray hit.  The random per-voxel tint fades
 // out once a voxel is smaller than a pixel.
-__device__ float3 voxelAlbedo(int64_t ix, int64_t iy, int64_t iz, double vs, float3 voxelNormal, float dist)
+__device__ float3 voxelAlbedo(int64_t ix, int64_t iy, int64_t iz, double vs, float3 voxelNormal, float dist, float focal)
 {
 	const double invScale = 1.0 / Terrain::WORLD_SCALE;   // world units -> metres
 	const double xm = (ix + 0.5) * vs * invScale, zm = (iz + 0.5) * vs * invScale;
@@ -891,7 +888,6 @@ __device__ float3 voxelAlbedo(int64_t ix, int64_t iy, int64_t iz, double vs, flo
 	const float j0 = (float)(h & 0xFFu) * (1.0f / 255.0f) - 0.5f;
 	const float j1 = (float)((h >> 8) & 0xFFu) * (1.0f / 255.0f) - 0.5f;
 	const float j2 = (float)((h >> 16) & 0xFFu) * (1.0f / 255.0f) - 0.5f;
-	const float focal = (float)dFrameInfo.Resolution.y * 0.5f / tanf(dFrameInfo.Fov * (0.5f * 3.14159265f / 180.0f));
 	const float pixels = (float)vs * focal / fmaxf(dist, 1e-3f);
 	const float amp = fminf(pixels, 1.0f);
 	return albedo * make_float3(1.0f + amp * (0.22f * j0 + 0.06f * j1),
@@ -993,12 +989,27 @@ __global__ void screenDispatchCascades(float3 camera_fwd, float3 camera_up, floa
 	// Same tanf as getRayDirection, evaluated once per block instead of once per pixel.
 	__shared__ float sScaleX;
 	__shared__ float sScaleY;
+	__shared__ float sFocal;
+	__shared__ float3 sSunDir;
+	__shared__ float sRayleighDensity;
+	__shared__ float sMieDensity;
+	__shared__ float sFogDensity;
+	__shared__ float sFogDensityT;
+	__shared__ float sSunAirMass;
 	if (threadIdx.x == 0 && threadIdx.y == 0)
 	{
 		const float aspectRatio = (float)dFrameInfo.Resolution.x / (float)dFrameInfo.Resolution.y;
 		const float fov = dFrameInfo.Fov * 3.1415f / 180.0f;
 		sScaleX = tanf(fov / 2.0f) * aspectRatio;
 		sScaleY = tanf(fov / 2.0f);
+		sFocal = (float)dFrameInfo.Resolution.y * 0.5f / tanf(dFrameInfo.Fov * (0.5f * 3.14159265f / 180.0f));
+		sSunDir = normalize(g_env.LightDirection);
+		sRayleighDensity = expf(-50.0f / kRayleighScaleHeight);
+		sMieDensity = expf(-50.0f / kMieScaleHeight);
+		const float camHeight = (float)camWorld.y * (float)Terrain::WORLD_SCALE;
+		sFogDensity = kFogDensityPerMetre * expf(-camHeight / kFogScaleHeightMetres);
+		sFogDensityT = kFogDensityPerMetre * expf(-fmaxf(camHeight, 0.0f) / kFogScaleHeightMetres);
+		sSunAirMass = fminf(1.0f / fmaxf(sSunDir.y, 0.05f), 20.0f);
 	}
 	__syncthreads();
 
@@ -1019,7 +1030,7 @@ __global__ void screenDispatchCascades(float3 camera_fwd, float3 camera_up, floa
 	const float3 faceNormal = -normal;
 	TraceStatAdd(STAT_PRIMARY_RAYS, 1);
 	TraceStatAdd(STAT_PRIMARY_STEPS, steps);
-	if (g_debugView == 9) { setPixelColor(screen_texture, screen_width, screen_height, x, y, hit ? make_float3(0.5f, 0.5f, 0.5f) : skyColor(ray_dir)); return; } // TMPEXP
+	if (g_debugView == 9) { setPixelColor(screen_texture, screen_width, screen_height, x, y, hit ? make_float3(0.5f, 0.5f, 0.5f) : skyColorPrepared(ray_dir, sSunDir, sRayleighDensity, sMieDensity)); return; } // TMPEXP
 	if (!hit && g_debugView == DEBUG_HEAT_PRIMARY)
 	{
 		setPixelColor(screen_texture, screen_width, screen_height, x, y, heatColor(steps));
@@ -1047,12 +1058,14 @@ __global__ void screenDispatchCascades(float3 camera_fwd, float3 camera_up, floa
 		uint64_t* slot;
 		const uint64_t key = shadeKey(ix, iy, iz, hitCascade, hitLod);
 		const uint32_t stamp = dFrameInfo.FrameNumber & 127u;
-		int shadeWork = 0;   // shadow steps + neighbourhood samples of a cache miss (heatmap / stats)
-		if (!shadeCacheFind(key, stamp, voxelNormal, inShadow, slot))
+		int shadeWork = 0;   // occupancy probes + shadow steps of a cache miss (heatmap / stats)
+		const float dist = length(voxelCenter);
+		const bool cacheHit = shadeCacheFind(key, stamp, voxelNormal, inShadow, slot);
+		if (!cacheHit)
 		{
 			// A neighbourhood that reached chunks without data yet will change once they stream in, and a
 			// face-normal fallback depends on the pixel's hit face: neither is cached.
-			const int normalState = VoxelNormal(g_cascades, hitCascade, hitLod, gridCentre, voxelNormal);
+			const int normalState = VoxelNormal(g_cascades, hitCascade, hitLod, gridCentre, voxelNormal, &shadeWork);
 			const int normalKind = normalState & 3;
 			// Bits 8..11: voxel-size doublings to the coarser neighbour.  A real cliff is taller
 			// than one of those voxels; a LOD step is not, and takes the slope of the surface above it.
@@ -1061,7 +1074,7 @@ __global__ void screenDispatchCascades(float3 camera_fwd, float3 camera_up, floa
 			bool cacheable = normalKind == 1;
 			const float vsU = (float)(1 << hitLod);
 			const bool seamWall = (normalKind == 0 || (normalState & 4)) &&
-				VoxelSolidAt(g_cascades, hitCascade, make_float3(gridCentre.x, gridCentre.y + vsU, gridCentre.z));
+				(++shadeWork, VoxelSolidAt(g_cascades, hitCascade, make_float3(gridCentre.x, gridCentre.y + vsU, gridCentre.z)));
 			if (seamWall)
 			{
 				const int limit = min(16, 1 + seamSpan);
@@ -1070,10 +1083,11 @@ __global__ void screenDispatchCascades(float3 camera_fwd, float3 camera_up, floa
 				for (int i = 2; i <= limit; ++i)
 				{
 					const float3 above = make_float3(gridCentre.x, gridCentre.y + (float)i * vsU, gridCentre.z);
+					++shadeWork;
 					if (VoxelSolidAt(g_cascades, hitCascade, above)) continue;
 					const float3 top = make_float3(gridCentre.x, above.y - vsU, gridCentre.z);
 					float3 topNormal;
-					topKind = VoxelNormal(g_cascades, hitCascade, hitLod, top, topNormal) & 3;
+					topKind = VoxelNormal(g_cascades, hitCascade, hitLod, top, topNormal, &shadeWork) & 3;
 					if (topKind != 0)
 					{
 						voxelNormal = topNormal;
@@ -1096,25 +1110,41 @@ __global__ void screenDispatchCascades(float3 camera_fwd, float3 camera_up, floa
 			}
 			int shadowSteps = 0;
 			inShadow = traceVoxelShadow(voxelNormal, shadeCentre, hitCascade, voxelSize, shadowSteps);
-			shadeWork = shadowSteps + 124;
+			shadeWork += shadowSteps;
 			TraceStatAdd(STAT_CACHE_MISSES, 1);
 			TraceStatAdd(STAT_SHADOW_STEPS, shadowSteps);
 			const uint32_t jitter = (uint32_t)(shadeKey(ix >> 4, iy >> 4, iz >> 4, hitCascade, hitLod) >> 58);
 			if (cacheable) shadeCacheStore(slot, key, stamp, jitter, voxelNormal, inShadow);
 		}
-
-		const float dist = length(voxelCenter);
 		if (g_debugView >= DEBUG_HEAT_PRIMARY)
 		{
 			const float3 c = g_debugView == DEBUG_NORMALS ? voxelNormal * 0.5f + make_float3(0.5f, 0.5f, 0.5f)
+			               : (g_debugView == DEBUG_HEAT_SHADING && cacheHit) ? make_float3(0.07f, 0.09f, 0.12f)
 			               : heatColor(g_debugView == DEBUG_HEAT_PRIMARY ? steps : shadeWork);
 			setPixelColor(screen_texture, screen_width, screen_height, x, y, c);
 			return;
 		}
-		float3 albedo = voxelAlbedo(ix, iy, iz, vs, voxelNormal, dist);
+		float3 albedo = voxelAlbedo(ix, iy, iz, vs, voxelNormal, dist, sFocal);
 		if (g_debugView == DEBUG_LOD)
 			albedo = lodTint(hitLod + hitCascade);
 		float3 color = shadeWorld(voxelNormal, voxelCenter, inShadow) * albedo;
+#if __CUDA_ARCH__ >= 700
+		// Neighboring pixels often share a voxel. The lit voxel color does not depend on the pixel.
+		{
+			const unsigned active = __activemask();
+			const unsigned hitPeers = __ballot_sync(active, cacheHit);
+			const unsigned match = __match_any_sync(active, static_cast<unsigned>(key))
+				& __match_any_sync(active, static_cast<unsigned>(key >> 32))
+				& hitPeers;
+			if (cacheHit)
+			{
+				const int leader = __ffs(static_cast<int>(match)) - 1;
+				color.x = __shfl_sync(match, color.x, leader);
+				color.y = __shfl_sync(match, color.y, leader);
+				color.z = __shfl_sync(match, color.z, leader);
+			}
+		}
+#endif
 		float3 voxelPos = voxelCenter;
 		voxelPos.x += camWorld.x;
 		voxelPos.y += camWorld.y;
@@ -1125,7 +1155,8 @@ __global__ void screenDispatchCascades(float3 camera_fwd, float3 camera_up, floa
 			heightFogTransmittance(
 				camWorld.y,
 				voxelPos.y,
-				dist
+				dist,
+				sFogDensityT
 			);
 
 		const float3 inScattering =
@@ -1133,7 +1164,9 @@ __global__ void screenDispatchCascades(float3 camera_fwd, float3 camera_up, floa
 				ray_dir,
 				camWorld.y,
 				voxelPos.y,
-				dist
+				dist,
+				sSunDir,
+				sSunAirMass
 			);
 
 
@@ -1141,9 +1174,9 @@ __global__ void screenDispatchCascades(float3 camera_fwd, float3 camera_up, floa
 
 		float3 finalColor = color * transmittance + inScattering;
 
-		float3 sky = skyColor(ray_dir) + sunDisk(ray_dir);
+		float3 sky = skyColorPrepared(ray_dir, sSunDir, sRayleighDensity, sMieDensity) + sunDisk(ray_dir, sSunDir);
 
-		float mix = heightFog(camWorld.y, voxelPos.y, dist * 0.5f);
+		float mix = heightFog(camWorld.y, voxelPos.y, dist * 0.5f, sFogDensity);
 		mix = powf(mix, 5.0f);
 
 		t.x = lerp(finalColor.x, sky.x, mix);
@@ -1156,7 +1189,7 @@ __global__ void screenDispatchCascades(float3 camera_fwd, float3 camera_up, floa
 	}
 	else
 	{
-		float3 color = skyColor(ray_dir) + sunDisk(ray_dir);
+		float3 color = skyColorPrepared(ray_dir, sSunDir, sRayleighDensity, sMieDensity) + sunDisk(ray_dir, sSunDir);
 		setPixelColor(screen_texture, screen_width, screen_height, x, y, color);
 	}
 }
@@ -1204,6 +1237,7 @@ void Graphics::RenderScreenCascades(const CascadeTable& table, uint32_t screen_w
 		CUDA_SAFE_CALL(cudaMemset(hShadeCache, 0, sizeof(uint64_t) << kShadeCacheLog2));
 		GetGlobalRegistry().set("g_shadeCache", hShadeCache);
 	}
+	hFrameInfo.FrameNumber++;
 	PublishFrameConstants(table, stream);
 
 	uint32_t dispatch_h = screen_height;
@@ -1212,7 +1246,6 @@ void Graphics::RenderScreenCascades(const CascadeTable& table, uint32_t screen_w
 	dim3 blockSize(16, 16, 1);
 	dim3 numBlocks((screen_width  + blockSize.x - 1) / blockSize.x,
 	               (dispatch_h   + blockSize.y - 1) / blockSize.y, 1);
-	hFrameInfo.FrameNumber++;
 
 	screenDispatchCascades<<<numBlocks, blockSize, 0, stream>>>(
 		camera_fwd, camera_up, camera_right, d_screen_texture, camera_world);

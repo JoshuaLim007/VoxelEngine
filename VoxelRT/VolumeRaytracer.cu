@@ -826,6 +826,8 @@ __device__ bool RaytraceCascadeImpl(int maxSteps, float3 origin, float3 ray,
     const float tdx = (dx != 0.0f) ? fabsf(1.0f / dx) : FLT_INF;
     const float tdy = (dy != 0.0f) ? fabsf(1.0f / dy) : FLT_INF;
     const float tdz = (dz != 0.0f) ? fabsf(1.0f / dz) : FLT_INF;
+    const float invDx = (dx != 0.0f) ? 1.0f / dx : 0.0f;
+    const float invDz = (dz != 0.0f) ? 1.0f / dz : 0.0f;
 
     int cx, cy, cz;
     float tmx, tmy, tmz;
@@ -917,8 +919,8 @@ __device__ bool RaytraceCascadeImpl(int maxSteps, float3 origin, float3 ray,
                     const float tA = fmaxf(0.0f, fmaxf(AxisEntryTime(tmx, tdx, dx),
                                              fmaxf(AxisEntryTime(tmy, tdy, dy), AxisEntryTime(tmz, tdz, dz))));
                     const int rx0 = cx & ~7, rz0 = cz & ~7;
-                    const float tBx = dx > 0.0f ? ((float)(rx0 + 8) - ox) / dx : (dx < 0.0f ? ((float)rx0 - ox) / dx : FLT_INF);
-                    const float tBz = dz > 0.0f ? ((float)(rz0 + 8) - oz) / dz : (dz < 0.0f ? ((float)rz0 - oz) / dz : FLT_INF);
+                    const float tBx = dx > 0.0f ? ((float)(rx0 + 8) - ox) * invDx : (dx < 0.0f ? ((float)rx0 - ox) * invDx : FLT_INF);
+                    const float tBz = dz > 0.0f ? ((float)(rz0 + 8) - oz) * invDz : (dz < 0.0f ? ((float)rz0 - oz) * invDz : FLT_INF);
                     const float tB = fminf(tBx, tBz);
                     const float yA = oy + tA * dy;
                     float tSkip = -1.0f;
@@ -927,10 +929,59 @@ __device__ bool RaytraceCascadeImpl(int maxSteps, float3 origin, float3 ray,
                     if (tSkip > tA + 1e-4f)
                     {
                         if (!(tSkip < tLimit)) break;    // bounded walk (fallback segment) ends in the gap
+                        float3 skipNormal = tSkip == tB ? (tBx <= tBz ? make_float3((float)sx, 0.0f, 0.0f) : make_float3(0.0f, 0.0f, (float)sz))
+                                                        : make_float3(0.0f, (float)sy, 0.0f);
+                        // A ray that clears this column can clear the next ones too. Keep jumping
+                        // while the ray stays above each column top for the whole crossing.
+                        if (tSkip == tB)
+                        {
+                            int walkedCol = col;
+                            int hx = cx, hz = cz;
+                            bool exitX = tBx <= tBz;
+                            for (int hop = 0; hop < 64; ++hop)
+                            {
+                                // Step into the neighbouring column across the face just crossed.
+                                // The cell walk is recovered once, after the chain ends.
+                                if (exitX)
+                                {
+                                    if (dx == 0.0f) break;
+                                    hx = dx > 0.0f ? (hx & ~7) + 8 : (hx & ~7) - 1;
+                                }
+                                else
+                                {
+                                    if (dz == 0.0f) break;
+                                    hz = dz > 0.0f ? (hz & ~7) + 8 : (hz & ~7) - 1;
+                                }
+                                const float yEnter = oy + (tSkip + 1e-4f) * dy;
+                                int hy = static_cast<int>(floorf(yEnter));
+                                if (dy < 0.0f && yEnter == static_cast<float>(hy))
+                                    --hy;
+                                if ((unsigned)hx >= (unsigned)lW || (unsigned)hy >= (unsigned)lH || (unsigned)hz >= (unsigned)lD)
+                                    break;
+                                int htx = hx + view.cell_offset.x;
+                                int htz = hz + view.cell_offset.z;
+                                if (htx >= lW) htx -= lW;
+                                if (htz >= lD) htz -= lD;
+                                const int nextCol = (htx >> 3) + (htz >> 3) * (lW >> 3);
+                                if (nextCol == walkedCol) break;
+                                const int topW2 = LoadI32(view.col_top + nextCol);
+                                const float top2 = topW2 == INT_MIN ? -1e9f : (float)(topW2 - view.cell_base_y);
+                                const int nx0 = hx & ~7, nz0 = hz & ~7;
+                                const float nBx = dx > 0.0f ? ((float)(nx0 + 8) - ox) * invDx : (dx < 0.0f ? ((float)nx0 - ox) * invDx : FLT_INF);
+                                const float nBz = dz > 0.0f ? ((float)(nz0 + 8) - oz) * invDz : (dz < 0.0f ? ((float)nz0 - oz) * invDz : FLT_INF);
+                                const float nB = fminf(nBx, nBz);
+                                if (!(nB > tSkip + 1e-4f) || fminf(yEnter, oy + nB * dy) < top2)
+                                    break;
+                                if (!(nB < tLimit)) { tSkip = nB; break; }
+                                tSkip = nB;
+                                exitX = nBx <= nBz;
+                                skipNormal = exitX ? make_float3((float)sx, 0.0f, 0.0f) : make_float3(0.0f, 0.0f, (float)sz);
+                                walkedCol = nextCol;
+                                ++columnSkips;
+                            }
+                        }
                         ReenterGrid(tSkip + 1e-4f, ox, oy, oz, dx, dy, dz, cx, cy, cz, tmx, tmy, tmz);
-
-                        hitNormal = tSkip == tB ? (tBx <= tBz ? make_float3((float)sx, 0.0f, 0.0f) : make_float3(0.0f, 0.0f, (float)sz))
-                                                : make_float3(0.0f, (float)sy, 0.0f);
+                        hitNormal = skipNormal;
                         ++total;
                         ++columnSkips;
                         continue;
@@ -975,8 +1026,8 @@ __device__ bool RaytraceCascadeImpl(int maxSteps, float3 origin, float3 ray,
             //    unloaded super-chunk: at least 8*(dSC-1) + 1 + the distance to the nearest face.
             // We skip d-1 EXTRA cells by actually stepping the DDA d-1 more times (so no
             // cell-coordinate desync); the standard step at the bottom advances 1 more cell.
-            int d = distField ? (int)LoadU8(distField + chunkIdx) : 1;
             const int dSC = (int)(scd & 0x7Fu);
+            int d = 1;
             if (dSC > 0)
             {
                 // chunkIdx is a tiled Morton code of (tcx, tcy, tcz), so the local
@@ -985,8 +1036,12 @@ __device__ bool RaytraceCascadeImpl(int maxSteps, float3 origin, float3 ray,
                 const int ly = tcy & 7;
                 const int lz = tcz & 7;
                 const int face = min(min(min(lx, 7 - lx), min(ly, 7 - ly)), min(lz, 7 - lz));
-                d = max(d, 8 * (dSC - 1) + 1 + face);
+                d = 8 * (dSC - 1) + 1 + face;
             }
+            // The distance field is capped, so a super-chunk bound that already reaches the cap
+            // cannot be improved by the per-cell load.
+            if (distField && d < 48)
+                d = max(d, (int)LoadU8(distField + chunkIdx));
             // ---- Distance-field skip ----
             // Skipped cells are cheap and bounded by the grid, so they do not use up the step budget.
             dfSkipped += d - 1;
@@ -1436,13 +1491,15 @@ __device__ float3 MapCascadeGrid(const CascadeTable& table, int cascade, float3 
 
 // 0/1 from this cascade, or from the next coarser one that actually has the point.
 // `transient` is set when a not-yet-resident chunk was skipped: the answer changes once it arrives.
-__device__ int SampleOccupancy(const CascadeTable& table, int cascade, float3 u, bool& transient)
+__device__ int SampleOccupancy(const CascadeTable& table, int cascade, float3 u, bool& transient, int* work = nullptr)
 {
+    if (work) ++*work;
     const int s = SampleResidentOccupancy(table, cascade, u, nullptr);
     if (s >= 0) return s;
     if (s == -2) transient = true;
     for (int c = cascade + 1; c < table.count; ++c)
     {
+        if (work) ++*work;
         const int sc = SampleResidentOccupancy(table, c, MapCascadeGrid(table, cascade, u, c), nullptr);
         if (sc >= 0) return sc;
         if (sc == -2) transient = true;
@@ -1452,10 +1509,11 @@ __device__ int SampleOccupancy(const CascadeTable& table, int cascade, float3 u,
 
 // lod+cascade of the chunk that owns `u`, walking outward past windows and streaming holes.
 // -1 when no cascade has the point.  A hole along the way marks `transient`.
-__device__ int ResidentShift(const CascadeTable& table, int cascade, float3 u, bool& transient)
+__device__ int ResidentShift(const CascadeTable& table, int cascade, float3 u, bool& transient, int* work = nullptr)
 {
     for (int c = cascade; c < table.count; ++c)
     {
+        if (work) ++*work;
         const float3 uc = c == cascade ? u : MapCascadeGrid(table, cascade, u, c);
         int lod = 0;
         const int s = SampleResidentOccupancy(table, c, uc, &lod);
@@ -1467,7 +1525,7 @@ __device__ int ResidentShift(const CascadeTable& table, int cascade, float3 u, b
 }
 
 __device__ float3 GatherOccupancyGradient(const CascadeTable& table, int cascade, float3 gridCentre, float step,
-                                          bool& incomplete, bool& transient)
+                                          bool& incomplete, bool& transient, int* work = nullptr)
 {
     float3 g = make_float3(0.0f, 0.0f, 0.0f);
     for (int z = -2; z <= 2; ++z)
@@ -1477,8 +1535,8 @@ __device__ float3 GatherOccupancyGradient(const CascadeTable& table, int cascade
                 if (z < 0 || (z == 0 && (y < 0 || (y == 0 && x <= 0)))) continue;
                 const float3 d = make_float3((float)x * step, (float)y * step, (float)z * step);
                 bool ta = false, tb = false;
-                const int a = SampleOccupancy(table, cascade, gridCentre + d, ta);
-                const int b = SampleOccupancy(table, cascade, gridCentre - d, tb);
+                const int a = SampleOccupancy(table, cascade, gridCentre + d, ta, work);
+                const int b = SampleOccupancy(table, cascade, gridCentre - d, tb, work);
                 if (a < 0 || b < 0) { incomplete = true; continue; }
                 if (ta || tb) transient = true;
                 AccumulateOccupancyPair(g, x, y, z, a, b);
@@ -1486,7 +1544,7 @@ __device__ float3 GatherOccupancyGradient(const CascadeTable& table, int cascade
     return g;
 }
 
-__device__ __noinline__ int VoxelNormal(const CascadeTable& table, int cascade, int lod, float3 gridCentre, float3& normal)
+__device__ __noinline__ int VoxelNormal(const CascadeTable& table, int cascade, int lod, float3 gridCentre, float3& normal, int* work)
 {
     const float vsU = (float)(1 << lod);
     const int selfShift = lod + cascade;
@@ -1498,7 +1556,7 @@ __device__ __noinline__ int VoxelNormal(const CascadeTable& table, int cascade, 
         for (int s = -1; s <= 1; s += 2)
         {
             bool t = false;
-            const int shift = ResidentShift(table, cascade, gridCentre + axis[a] * (float)s, t);
+            const int shift = ResidentShift(table, cascade, gridCentre + axis[a] * (float)s, t, work);
             if (t) transient = true;
             if (shift < 0 || shift != selfShift) seam = true;
             if (shift > selfShift) maxDelta = max(maxDelta, shift - selfShift);
@@ -1508,7 +1566,7 @@ __device__ __noinline__ int VoxelNormal(const CascadeTable& table, int cascade, 
     if (maxDelta > 4) maxDelta = 4;
 
     bool incomplete = false;
-    float3 g = GatherOccupancyGradient(table, cascade, gridCentre, vsU, incomplete, transient);
+    float3 g = GatherOccupancyGradient(table, cascade, gridCentre, vsU, incomplete, transient, work);
     // Face of a coarser chunk: sample at the coarser voxel size.  That is the kernel the other
     // side evaluates natively, so the two slopes meet instead of one of them snapping to a
     // staircase face or to a made-up horizontal.
@@ -1516,7 +1574,7 @@ __device__ __noinline__ int VoxelNormal(const CascadeTable& table, int cascade, 
     {
         bool coarseIncomplete = false;
         const float3 gCoarse = GatherOccupancyGradient(table, cascade, gridCentre, vsU * (float)(1 << maxDelta),
-                                                      coarseIncomplete, transient);
+                                                      coarseIncomplete, transient, work);
         if (dot(gCoarse, gCoarse) > 1e-6f) g = gCoarse;
         incomplete = incomplete || coarseIncomplete;
     }

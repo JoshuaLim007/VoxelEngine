@@ -394,7 +394,7 @@ namespace GPUDDA {
 	// frame but not cacheable (a chunk in the neighbourhood was not resident yet, or a sample
 	// had no data in any cascade).  Bit 4: the voxel sits on a LOD or cascade boundary.
 	// Bits 8..11: how many voxel-size doublings the coarser neighbour is (0 if none).
-	__device__ int VoxelNormal(const CascadeTable& table, int cascade, int lod, float3 gridCentre, float3& normal);
+	__device__ int VoxelNormal(const CascadeTable& table, int cascade, int lod, float3 gridCentre, float3& normal, int* work = nullptr);
 
 	// Host check of the occupancy-gradient weights.  Returns false if a ramp is flattened the way
 	// the old border guess flattened it.
