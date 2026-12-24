@@ -178,10 +178,16 @@
   <ItemGroup>
     <ClCompile Include="AgentSession.cpp" />
     <ClCompile Include="ObservationWriter.cpp" />
+    <ClCompile Include="PhysicsWorld.cpp" />
+    <ClCompile Include="GameWorld.cpp" />
+    <ClCompile Include="DayNight.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="AgentSession.h" />
     <ClInclude Include="ObservationWriter.h" />
+    <ClInclude Include="PhysicsWorld.h" />
+    <ClInclude Include="GameWorld.h" />
+    <ClInclude Include="DayNight.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

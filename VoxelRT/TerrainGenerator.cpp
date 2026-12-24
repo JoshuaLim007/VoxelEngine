@@ -759,5 +759,183 @@ void BuildSuperChunk(int64_t sx, int64_t sy, int64_t sz, int cascade, int lod, S
     }
 }
 
+namespace {
+
+inline int64_t FloorDiv32(int64_t v) {
+    return v >= 0 ? (v >> 5) : -(((-v) + 31) >> 5);
+}
+
+inline int LocalVoxel(int64_t v) {
+    const int64_t m = v & 31;
+    return static_cast<int>(m);
+}
+
+float SampleLattice(const Lattice& lat, int vx, int vy, int vz, int stride) {
+    const int cells = lat.n;
+    const int cx = vx / stride, cy = vy / stride, cz = vz / stride;
+    const float fx = (static_cast<float>(vx % stride) + 0.5f) / static_cast<float>(stride);
+    const float fy = (static_cast<float>(vy % stride) + 0.5f) / static_cast<float>(stride);
+    const float fz = (static_cast<float>(vz % stride) + 0.5f) / static_cast<float>(stride);
+    const int n1 = cells + 1;
+    const float* p = lat.v.data() + (static_cast<size_t>(cz) * n1 + cy) * n1 + cx;
+    const size_t sy = static_cast<size_t>(n1), sz = static_cast<size_t>(n1) * n1;
+    const float a0 = p[0] + (p[sy] - p[0]) * fy;
+    const float b0 = p[sz] + (p[sz + sy] - p[sz]) * fy;
+    const float p0 = a0 + (b0 - a0) * fz;
+    const float a1 = p[1] + (p[sy + 1] - p[1]) * fy;
+    const float b1 = p[sz + 1] + (p[sz + sy + 1] - p[sz + 1]) * fy;
+    const float p1 = a1 + (b1 - a1) * fz;
+    return p0 + (p1 - p0) * fx;
+}
+
+void VoxelizeLod0BrickUncached(int64_t bx, int64_t by, int64_t bz, uint32_t bits[1024]) {
+    std::fill(bits, bits + 1024, 0u);
+    const LodParams P = MakeLodParams(0, 0);
+    const double bx0 = static_cast<double>(bx) * BRICK_DIM;
+    const double by0 = static_cast<double>(by) * BRICK_DIM;
+    const double bz0 = static_cast<double>(bz) * BRICK_DIM;
+    const int cells = static_cast<int>(P.bd) / P.stride;
+    const double spacing = P.stride * P.voxel;
+
+    float heights[32 * 32];
+    double hMin = 1e30, hMax = -1e30;
+    for (int vz = 0; vz < 32; ++vz)
+        for (int vx = 0; vx < 32; ++vx) {
+            const float h = static_cast<float>(HeightAt(bx0 + vx + 0.5, bz0 + vz + 0.5, P.voxel));
+            heights[vx + 32 * vz] = h;
+            hMin = std::min(hMin, static_cast<double>(h));
+            hMax = std::max(hMax, static_cast<double>(h));
+        }
+
+    const double yBot = by0 + 0.5 * P.voxel;
+    const double yTop = by0 + (P.bd - 0.5) * P.voxel;
+    const double depthLo = hMin - yTop, depthHi = hMax - yBot;
+    if (yBot > hMax + P.overhang) return;
+    if (yTop < hMin - P.overhang && !(P.caveDepth > 0.0 && depthLo < P.caveDepth && depthHi > kCaveMinDepth)) {
+        std::fill(bits, bits + 1024, 0xFFFFFFFFu);
+        return;
+    }
+
+    const bool useOverhang = P.overhang > 0.0 && depthHi > -P.overhang && depthLo < P.overhang;
+    const bool useCave = P.caveDepth > 0.0 && depthLo < P.caveDepth && depthHi > kCaveMinDepth;
+    static thread_local FieldScratch scratch;
+    static thread_local Lattice latOverhang, latA, latB, latC;
+    if (useOverhang)
+        FillTwoOctaveLattice(latOverhang, scratch, bx0, by0, bz0, spacing, cells,
+                             24.0 * kWorldScale, 24.0 * kWorldScale, kSeedOverhang, 0.75,
+                             9.0 * kWorldScale, 9.0 * kWorldScale, kSeedOverhang + 1u, 0.35);
+    if (useCave) {
+        FillOneOctaveLattice(latA, scratch, bx0, by0, bz0, spacing, cells, 150.0 * kWorldScale, 110.0 * kWorldScale, kSeedTunnelA);
+        FillOneOctaveLattice(latB, scratch, bx0, by0, bz0, spacing, cells, 150.0 * kWorldScale, 110.0 * kWorldScale, kSeedTunnelB);
+        FillOneOctaveLattice(latC, scratch, bx0, by0, bz0, spacing, cells, 260.0 * kWorldScale, 160.0 * kWorldScale, kSeedCavern);
+    }
+
+    for (int vz = 0; vz < 32; ++vz)
+        for (int vy = 0; vy < 32; ++vy)
+            for (int vx = 0; vx < 32; ++vx) {
+                const double h = heights[vx + 32 * vz];
+                const double yc = by0 + vy + 0.5;
+                const double depth = h - yc;
+                bool solid;
+                if (useOverhang && depth > -P.overhang && depth < P.overhang)
+                    solid = depth > -P.overhang * SampleLattice(latOverhang, vx, vy, vz, P.stride);
+                else
+                    solid = depth > 0.0;
+                if (solid && useCave && depth > kCaveMinDepth && depth < P.caveDepth) {
+                    if ((std::fabs(SampleLattice(latA, vx, vy, vz, P.stride)) < kTunnelWidth &&
+                         std::fabs(SampleLattice(latB, vx, vy, vz, P.stride)) < kTunnelWidth) ||
+                        SampleLattice(latC, vx, vy, vz, P.stride) > kCavernLevel)
+                        solid = false;
+                }
+                if (solid) {
+                    const uint32_t i = static_cast<uint32_t>(vx + 32 * (vy + 32 * vz));
+                    bits[i >> 5] |= 1u << (i & 31u);
+                }
+            }
+}
+
+struct BrickCacheEntry {
+    int64_t bx = 0, by = 0, bz = 0;
+    bool valid = false;
+    uint32_t bits[1024]{};
+};
+
+constexpr int kBrickCacheSize = 64;
+
+BrickCacheEntry& BrickCacheSlot(int64_t bx, int64_t by, int64_t bz) {
+    static thread_local BrickCacheEntry cache[kBrickCacheSize];
+    static thread_local uint32_t clock = 0;
+    for (BrickCacheEntry& e : cache)
+        if (e.valid && e.bx == bx && e.by == by && e.bz == bz) return e;
+    BrickCacheEntry& e = cache[clock++ % kBrickCacheSize];
+    e.bx = bx; e.by = by; e.bz = bz; e.valid = true;
+    VoxelizeLod0BrickUncached(bx, by, bz, e.bits);
+    return e;
+}
+
+bool SolidAtLod0(int64_t ix, int64_t iy, int64_t iz) {
+    const int64_t bx = FloorDiv32(ix);
+    const int64_t by = FloorDiv32(iy);
+    const int64_t bz = FloorDiv32(iz);
+    const BrickCacheEntry& e = BrickCacheSlot(bx, by, bz);
+    const uint32_t i = static_cast<uint32_t>(LocalVoxel(ix) + 32 * (LocalVoxel(iy) + 32 * LocalVoxel(iz)));
+    return (e.bits[i >> 5] & (1u << (i & 31u))) != 0;
+}
+
+} // namespace
+
+bool SolidAt(int64_t ix, int64_t iy, int64_t iz) {
+    return SolidAtLod0(ix, iy, iz);
+}
+
+void VoxelizeLod0Brick(int64_t bx, int64_t by, int64_t bz, uint32_t bits[1024]) {
+    VoxelizeLod0BrickUncached(bx, by, bz, bits);
+}
+
+bool TestSolidAtMatchesChunk() {
+    const double ground = SurfaceHeight(16.5, 16.5);
+    const int64_t sy = static_cast<int64_t>(std::floor(ground / static_cast<double>(SC_VOXEL_DIM)));
+    SuperChunkData chunk;
+    BuildSuperChunk(0, sy, 0, 0, 0, chunk);
+    if (chunk.canceled) return false;
+
+    int checked = 0, mismatches = 0;
+    for (int lz = 0; lz < 8; ++lz)
+        for (int ly = 0; ly < 8; ++ly)
+            for (int lx = 0; lx < 8; ++lx) {
+                const uint32_t cell = chunk.cell[lx + ly * 8 + lz * 64];
+                const int64_t bx = lx, by = sy * 8 + ly, bz = lz;
+                for (int s = 0; s < 8; ++s) {
+                    const int vx = (s * 7) & 31, vy = (s * 11) & 31, vz = (s * 13) & 31;
+                    const int64_t ix = bx * 32 + vx, iy = by * 32 + vy, iz = bz * 32 + vz;
+                    bool expect = false;
+                    if (cell == CELL_SOLID) expect = true;
+                    else if (cell != CELL_EMPTY) {
+                        const uint32_t words = BrickDataWords(0);
+                        const uint32_t* brick = chunk.words.data() + cell;
+                        const uint32_t morton = [&]() {
+                            auto part = [](uint32_t x) {
+                                x &= 0x7;
+                                x = (x | (x << 8)) & 0x00000F00Fu;
+                                x = (x | (x << 4)) & 0x000C30C3u;
+                                x = (x | (x << 2)) & 0x00249249u;
+                                return x;
+                            };
+                            const uint32_t tiles = 4;
+                            return ((vx >> 3) * 512u + part(vx)) |
+                                   (((vy >> 3) * tiles * 512u + (part(vy) << 1))) |
+                                   (((vz >> 3) * tiles * tiles * 512u + (part(vz) << 2)));
+                        }();
+                        expect = (brick[1 + (morton >> 5)] & (1u << (morton & 31u))) != 0;
+                        (void)words;
+                    }
+                    const bool got = SolidAt(ix, iy, iz);
+                    ++checked;
+                    if (got != expect) ++mismatches;
+                }
+            }
+    return checked > 0 && mismatches == 0;
+}
+
 } // namespace Terrain
 } // namespace GPUDDA

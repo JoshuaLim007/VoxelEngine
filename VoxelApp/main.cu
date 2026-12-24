@@ -7,6 +7,9 @@
 #include "ChunkStreamingManager.cuh"
 #include "PostProcess.cuh"
 #include "TerrainGenerator.h"
+#include "PhysicsWorld.h"
+#include "GameWorld.h"
+#include "DayNight.h"
 #include "BloomPassOptical.cuh"
 #include "AgentSession.h"
 #include "ObservationWriter.h"
@@ -40,7 +43,10 @@ constexpr double kStartClearanceMetres = 12.0;
 //   --capture-seconds s    (capture) save after s seconds instead of waiting for streaming to settle
 //   --capture-at-fly-end   (capture) save in the last frame of the --fly-to flight (streaming still busy)
 //   --fly-after-settle     (capture) start the flight only once the world at the start position has loaded
-//   --pos x y z            start position (world units; WORLD_SCALE = 10 units per metre)
+//   --pos x y z            start position (world units; 1 voxel = 10 cm, 10 voxels = 1 m)
+//   --time hours           time of day in hours (default 10)
+//   --day-length seconds   real seconds per full day (default 360; 0 pauses the cycle)
+//   --fly                  start in free-fly camera mode (Tab toggles fly / walk)
 //   --fly-to x y z         (capture) fly in a straight line there first, over --fly-frames frames
 //   --yaw deg --pitch deg  start orientation
 //   --lod-debug            tint voxels by LOD level (F1 toggles it at runtime)
@@ -95,6 +101,9 @@ struct Options
     std::string observeDir = "agent-out";
     bool agent = false;
     bool hidden = false;
+    double timeHours = 10.0;
+    double dayLength = 360.0;
+    bool fly = false;
 };
 
 static Options ParseOptions(int argc, char **argv)
@@ -144,6 +153,9 @@ static Options ParseOptions(int argc, char **argv)
         else if (a == "--observe-dir" && next(1)) o.observeDir = argv[++i];
         else if (a == "--agent") o.agent = true;
         else if (a == "--hidden") o.hidden = true;
+        else if (a == "--time" && next(1)) o.timeHours = std::atof(argv[++i]);
+        else if (a == "--day-length" && next(1)) o.dayLength = std::atof(argv[++i]);
+        else if (a == "--fly") o.fly = true;
     }
     if (!o.observePath.empty()) o.observeDir = o.observePath;
     return o;
@@ -347,6 +359,26 @@ int main(int argc, char **argv)
         std::cerr << "Occupancy normal self-test failed\n";
         return 1;
     }
+    if (GPUDDA::Terrain::UnitsToMetres(10.0) != 1.0 || GPUDDA::Terrain::MetresToUnits(1.0) != 10.0)
+    {
+        std::cerr << "World scale self-test failed: expected 1 voxel = 10 cm\n";
+        return 1;
+    }
+    if (!GPUDDA::Terrain::TestSolidAtMatchesChunk())
+    {
+        std::cerr << "SolidAt self-test failed\n";
+        return 1;
+    }
+    if (!Physics::TestRaycast())
+    {
+        std::cerr << "Physics raycast self-test failed\n";
+        return 1;
+    }
+    if (!TestPlayerWalk())
+    {
+        std::cerr << "Player walk self-test failed\n";
+        return 1;
+    }
     const auto appStart = std::chrono::steady_clock::now();
     Options opts = ParseOptions(argc, argv);
     const bool monteCarlo = opts.monteCarlo > 0;
@@ -407,14 +439,34 @@ int main(int argc, char **argv)
     // Block until the chunks around the camera are loaded to show something
     streamingMgr.WaitForInitialChunks(cam_pos.x, cam_pos.y, cam_pos.z, /*radius_sc=*/1);
 
-    GPUDDA::Graphics::Environment env{};
-    env.LightDirection =
-        normalize(make_float3(0.35f, 0.65f, 0.60f));
-    env.LightColor =
-        make_float3(1.0f, 0.97f, 0.92f) * 10.0f;
-    env.AmbientColor =
-        make_float3(0.25f, 0.32f, 0.45f);
-    GPUDDA::Graphics::SetEnvironment(env);
+    DayNightCycle dayNight;
+    dayNight.SetHours(opts.timeHours);
+    dayNight.SetDayLengthSeconds(opts.dayLength);
+    if (captureMode || observeMode || monteCarlo) dayNight.SetPaused(true);
+    auto applyLighting = [](const DayNightLighting& light) {
+        GPUDDA::Graphics::Environment env{};
+        env.LightDirection = make_float3(light.lightDir[0], light.lightDir[1], light.lightDir[2]);
+        env.LightColor = make_float3(light.lightColor[0], light.lightColor[1], light.lightColor[2]);
+        env.AmbientColor = make_float3(light.ambient[0], light.ambient[1], light.ambient[2]);
+        env.SunDirection = make_float3(light.sunDir[0], light.sunDir[1], light.sunDir[2]);
+        env.MoonDirection = make_float3(light.moonDir[0], light.moonDir[1], light.moonDir[2]);
+        env.NightAmount = light.nightAmount;
+        env.TimeHours = light.timeHours;
+        GPUDDA::Graphics::SetEnvironment(env);
+    };
+    applyLighting(dayNight.MakeLighting());
+
+    GameWorld gameWorld;
+    Entity& playerEntity = gameWorld.CreateEntity();
+    PlayerController* player = playerEntity.AddComponent<PlayerController>();
+    playerEntity.yaw = cam_eular.y;
+    playerEntity.pitch = cam_eular.x;
+    player->SpawnOnGround(cam_pos.x, cam_pos.z);
+    bool walkMode = !opts.fly && !machineMode;
+    if (walkMode) {
+        cam_pos = {player->EyePosition().x, player->EyePosition().y, player->EyePosition().z};
+        SDL_SetRelativeMouseMode(SDL_TRUE);
+    }
     GPUDDA::Graphics::SetFOV(kFovDegrees);
     int debugView = opts.debugView >= 0 ? opts.debugView : (opts.lodDebug ? 1 : 0);
     GPUDDA::Graphics::SetDebugView(debugView);
@@ -705,7 +757,7 @@ int main(int argc, char **argv)
                 if (e.button.button == SDL_BUTTON_LEFT)
                 {
                     clicking = false;
-                    SDL_SetRelativeMouseMode(SDL_FALSE);
+                    if (!walkMode) SDL_SetRelativeMouseMode(SDL_FALSE);
                 }
             }
             if (e.type == SDL_MOUSEWHEEL && e.wheel.y != 0)
@@ -713,7 +765,7 @@ int main(int argc, char **argv)
                 speedScale *= std::pow(2.0, e.wheel.y);
                 speedScale = std::min(std::max(speedScale, 1.0 / 64.0), 1.0e9);
             }
-            if (e.type == SDL_MOUSEMOTION && clicking)
+            if (e.type == SDL_MOUSEMOTION && (clicking || walkMode))
             {
                 // Screen Y grows downward. Positive pitch looks up, so mouse-down
                 // must decrease pitch. Relative motion keeps turning at the window edge.
@@ -750,6 +802,24 @@ int main(int argc, char **argv)
         }
 
         if (keyboard.down(SDL_SCANCODE_F2)) fxaaPass->enabled = !fxaaPass->enabled;
+        if (keyboard.down(SDL_SCANCODE_TAB) && !machineMode)
+        {
+            walkMode = !walkMode;
+            if (walkMode)
+            {
+                playerEntity.yaw = cam_eular.y;
+                playerEntity.pitch = cam_eular.x;
+                player->SpawnOnGround(cam_pos.x, cam_pos.z);
+                SDL_SetRelativeMouseMode(SDL_TRUE);
+            }
+            else
+            {
+                SDL_SetRelativeMouseMode(clicking ? SDL_TRUE : SDL_FALSE);
+            }
+        }
+        if (keyboard.down(SDL_SCANCODE_P)) dayNight.TogglePaused();
+        if (keyboard.down(SDL_SCANCODE_LEFTBRACKET)) dayNight.SetDayLengthSeconds(std::max(30.0, dayNight.DayLengthSeconds() * 0.5));
+        if (keyboard.down(SDL_SCANCODE_RIGHTBRACKET)) dayNight.SetDayLengthSeconds(dayNight.DayLengthSeconds() * 2.0);
         }
         double camUnitsPerSec = 0.0;
         {
@@ -781,7 +851,36 @@ int main(int argc, char **argv)
             cam_eular.y = pose.yaw;
         }
 
-        if (!captureMode && !monteCarlo && !observeMode && !agentOwnsCamera)
+        if (walkMode && !captureMode && !monteCarlo && !observeMode && !agentOwnsCamera)
+        {
+            InputState input;
+            input.forward = keyboard.held(SDL_SCANCODE_W);
+            input.back = keyboard.held(SDL_SCANCODE_S);
+            input.left = keyboard.held(SDL_SCANCODE_A);
+            input.right = keyboard.held(SDL_SCANCODE_D);
+            input.jump = keyboard.held(SDL_SCANCODE_SPACE);
+            input.sprint = keyboard.held(SDL_SCANCODE_LSHIFT);
+            playerEntity.yaw = cam_eular.y;
+            playerEntity.pitch = cam_eular.x;
+            // Fixed 60 Hz steps keep voxel collision from changing with frame time.
+            static float walkAccum = 0.0f;
+            walkAccum += static_cast<float>(std::min(dt, 0.1));
+            const float walkStep = 1.0f / 60.0f;
+            int walkIters = 0;
+            while (walkAccum >= walkStep && walkIters < 4) {
+                gameWorld.Update(input, walkStep);
+                walkAccum -= walkStep;
+                ++walkIters;
+            }
+            if (walkIters == 0) gameWorld.Update(input, walkStep);
+            cam_eular.y = playerEntity.yaw;
+            cam_eular.x = playerEntity.pitch;
+            const Physics::Vec3 eye = player->EyePosition();
+            cam_pos = {eye.x, eye.y, eye.z};
+            const Physics::Vec3 vel = player->Velocity();
+            cam_speed = std::sqrt(vel.x * vel.x + vel.z * vel.z) * stepDt;
+        }
+        else if (!captureMode && !monteCarlo && !observeMode && !agentOwnsCamera)
         {
             if (keyboard.held(SDL_SCANCODE_W))
             {
@@ -827,6 +926,8 @@ int main(int argc, char **argv)
             cam_pos.z = flyStart.z + (opts.flyTo[2] - flyStart.z) * t;
         }
         camUnitsPerSec = dt > 1.0e-4 ? cam_speed / dt : 0.0;
+        dayNight.Advance(dt);
+        applyLighting(dayNight.MakeLighting());
         }
         auto tick = []() { return std::chrono::steady_clock::now(); };
         auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
@@ -985,7 +1086,9 @@ int main(int argc, char **argv)
             Logger::getInstance().write("Voxel pool", st.pool_used_words * 4 / (1024 * 1024), " / ",
                 st.pool_total_words * 4 / (1024 * 1024), " MB, data bricks: ", st.data_bricks,
                 ", solid bricks: ", st.solid_bricks, ", starved: ", st.starved, ", LOD bias: ", st.lod_bias);
-            Logger::getInstance().write("Camera", cam_pos.x, ", ", cam_pos.y, ", ", cam_pos.z, "  speed x", speedScale);
+            Logger::getInstance().write("Camera", cam_pos.x, ", ", cam_pos.y, ", ", cam_pos.z,
+                "  ", GPUDDA::Terrain::UnitsToMetres(cam_pos.x), "m, ", GPUDDA::Terrain::UnitsToMetres(cam_pos.y), "m, ", GPUDDA::Terrain::UnitsToMetres(cam_pos.z), "m",
+                walkMode ? "  walk" : "  fly", "  time ", dayNight.Hours(), "h");
             GPUDDA::GpuProfiler::Get().Resolve();
             const char* slowName[1] = {};
             float slowMs[1] = {};

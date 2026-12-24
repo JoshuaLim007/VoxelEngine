@@ -37,8 +37,16 @@ constexpr uint32_t BRICKS_PER_SC  = SC_BRICK_DIM * SC_BRICK_DIM * SC_BRICK_DIM;
 constexpr int      MAX_LOD        = 6;    // brick dim 32 >> lod; lod 5 is 1 voxel, lod 6 is 0
 // Cascades scale the whole grid by 2^cascade (cell = 32 * 2^cascade world units).
 constexpr int      MAX_CASCADE_SHIFT = 20;
+// World units are voxels. 1 voxel = 10 cm, so 10 voxels = 1 metre.
+constexpr double   VOXEL_SIZE_METRES = 0.1;
+constexpr double   VOXELS_PER_METRE  = 10.0;
+constexpr double   METRES_PER_VOXEL  = VOXEL_SIZE_METRES;
 // Landscape size in voxels per authoring unit (all generator lengths are multiplied by it).
-constexpr double   WORLD_SCALE = 10.0;
+constexpr double   WORLD_SCALE = VOXELS_PER_METRE;
+
+inline constexpr double UnitsToMetres(double units) { return units * METRES_PER_VOXEL; }
+inline constexpr double MetresToUnits(double metres) { return metres * VOXELS_PER_METRE; }
+inline constexpr double UnitsToCentimetres(double units) { return units * (VOXEL_SIZE_METRES * 100.0); }
 
 // Per-cell state stored in the GPU cell index array.
 constexpr uint32_t CELL_EMPTY = 0xFFFFFFFFu;  // no voxels
@@ -79,6 +87,16 @@ void BuildSuperChunk(int64_t sx, int64_t sy, int64_t sz, int cascade, int lod, S
 // Ground height of the base landscape at a world position (before overhangs/caves), as seen
 // by voxels of the given edge length (octaves narrower than two voxels are dropped).
 double SurfaceHeight(double x, double z, double voxel = 1.0);
+
+// LOD-0 occupancy of the generated world at integer voxel (ix, iy, iz). Matches the voxels
+// written by BuildSuperChunk(..., cascade=0, lod=0), including overhangs and caves.
+bool SolidAt(int64_t ix, int64_t iy, int64_t iz);
+
+// Fills 32^3 occupancy bits for one LOD-0 brick. Index = vx + 32 * (vy + 32 * vz).
+void VoxelizeLod0Brick(int64_t bx, int64_t by, int64_t bz, uint32_t bits[1024]);
+
+// True when SolidAt agrees with a freshly built LOD-0 super-chunk.
+bool TestSolidAtMatchesChunk();
 
 // Highest world y that any solid voxel (or uniform solid cell) of `cascade` can reach, whatever
 // its LOD: nothing above it is ever generated, so rays above it only see sky.

@@ -3,6 +3,8 @@
 
 #include <cuda_runtime.h>
 #include <device_launch_parameters.h>
+#include <cstdint>
+#include <cstring>
 #include <vector>
 #include <chrono>
 #include <iostream>
@@ -26,26 +28,57 @@ namespace GPUDDA
 {
 	namespace Graphics
 	{
+		// Intermediate frame pixels are IEEE 754 binary16, stored in the same 8-byte BGRA layout.
+		// The present and readback paths convert this linear HDR image to RGBA8 at the end.
 		struct BGRA16u {
 			uint16_t b, g, r, a;
 			__device__ __host__ float3 to_float3() const {
-				return float3{
-					(float)r * (HDR_MAX / 65535.0f),
-					(float)g * (HDR_MAX / 65535.0f),
-					(float)b * (HDR_MAX / 65535.0f)
-				};
+				return float3{ to_float(r), to_float(g), to_float(b) };
 			}
 			static constexpr int CHANNEL_COUNT = 4;
-			static constexpr int HDR_BITS = 8;
-			static constexpr float HDR_MAX = 1 << HDR_BITS;
-			static constexpr int SDR_LEVELS = (1 << (sizeof(uint16_t) * 8)) / HDR_MAX;
 
-			__device__ __host__ static float to_float(uint16_t v) {
-				return (float)v * (HDR_MAX / 65535.0f);
+			__device__ __host__ static float to_float(uint16_t h) {
+				const uint32_t sign = (uint32_t)(h >> 15) << 31;
+				const uint32_t exp = (h >> 10) & 31u;
+				const uint32_t mant = h & 1023u;
+				uint32_t bits;
+				if (exp == 0) {
+					if (mant == 0) bits = sign;
+					else {
+						uint32_t m = mant;
+						uint32_t e = 127 - 15 + 1;
+						while ((m & 1024u) == 0) { m <<= 1; --e; }
+						bits = sign | (e << 23) | ((m & 1023u) << 13);
+					}
+				} else if (exp == 31) {
+					bits = sign | 0x7f800000u | (mant << 13);
+				} else {
+					bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+				}
+				float out;
+				memcpy(&out, &bits, sizeof(out));
+				return out;
 			}
 			__device__ __host__ static uint16_t from_float(float v) {
-				v = fminf(fmaxf(v, 0.0f), HDR_MAX);
-				return (uint16_t)roundf(v * (65535.0f / HDR_MAX));
+				uint32_t bits;
+				memcpy(&bits, &v, sizeof(bits));
+				const uint32_t sign = (bits >> 16) & 0x8000u;
+				int32_t exp = (int32_t)((bits >> 23) & 255u) - 127 + 15;
+				uint32_t mant = bits & 0x7fffffu;
+				if (((bits >> 23) & 255u) == 255u)
+					return (uint16_t)(sign | 0x7c00u | (mant ? 0x200u : 0u));
+				if (exp <= 0) {
+					if (exp < -10) return (uint16_t)sign;
+					mant |= 0x800000u;
+					const uint32_t shift = (uint32_t)(14 - exp);
+					uint32_t halfMant = mant >> shift;
+					if ((mant >> (shift - 1)) & 1u) ++halfMant;
+					return (uint16_t)(sign | halfMant);
+				}
+				if (exp >= 31) return (uint16_t)(sign | 0x7c00u);
+				uint16_t half = (uint16_t)(sign | ((uint32_t)exp << 10) | (mant >> 13));
+				if (mant & 0x1000u) ++half;
+				return half;
 			}
 		};
 
@@ -53,6 +86,10 @@ namespace GPUDDA
 			float3 LightDirection;
 			float3 LightColor;
 			float3 AmbientColor;
+			float3 SunDirection;
+			float3 MoonDirection;
+			float NightAmount;
+			float TimeHours;
 		};
 
 		__host__ __device__ void GetDirections(float3 eularAngles, float3* forwad, float3* up, float3* right);

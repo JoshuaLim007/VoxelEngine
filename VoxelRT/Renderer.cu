@@ -344,6 +344,7 @@ __device__ float3 skyColorPrepared(float3 rayDir, float3 sunDir, float rayleighD
 
 	const float sunElevation =
 		fmaxf(sunDir.y, 0.02f);
+	const float dayAmount = 1.0f - g_env.NightAmount;
 
 	const float sunAirMass =
 		fminf(1.0f / sunElevation, 20.0f);
@@ -372,9 +373,32 @@ __device__ float3 skyColorPrepared(float3 rayDir, float3 sunDir, float rayleighD
 	const float3 mie =
 		mieScatter * phaseM * 12.0f;
 
-	float3 sky = (rayleigh + mie) * sunTransmittance;
+	float3 sky = (rayleigh + mie) * sunTransmittance * dayAmount;
+	const float sunsetGlow = fminf(fmaxf(1.0f - sunDir.y / 0.42f, 0.0f), 1.0f) * dayAmount;
+	const float sunFacing = fmaxf(mu, 0.0f);
+	sky *= lerp(make_float3(1.0f), make_float3(1.15f, 0.38f, 0.08f), sunsetGlow * sunFacing * sunFacing);
 
-	return sky;
+	// Night sky: deep blue with a faint horizon and hashed stars.
+	const float3 nightZenith = make_float3(0.004f, 0.007f, 0.020f);
+	const float3 nightHorizon = make_float3(0.020f, 0.028f, 0.055f);
+	float3 nightSky = lerp(nightHorizon, nightZenith, fmaxf(rayDir.y, 0.0f));
+	const float starCell = 220.0f;
+	const float3 starP = rayDir * starCell;
+	const float3 starF = starP - make_float3(floorf(starP.x), floorf(starP.y), floorf(starP.z));
+	const float3 starD = starF - make_float3(0.5f, 0.5f, 0.5f);
+	const int sx = (int)floorf(starP.x), sy = (int)floorf(starP.y), sz = (int)floorf(starP.z);
+	uint32_t starHash = (uint32_t)(sx * 73856093) ^ (uint32_t)(sy * 19349663) ^ (uint32_t)(sz * 83492791);
+	starHash ^= starHash >> 16;
+	if ((starHash & 255u) > 242u && rayDir.y > 0.02f && dot(starD, starD) < 0.035f)
+	{
+		const float mag = 0.45f + 0.55f * ((starHash >> 8) & 255u) * (1.0f / 255.0f);
+		nightSky += make_float3(mag, mag, mag * 1.05f);
+	}
+	const float sunset = fminf(fmaxf(1.0f - sunDir.y / 0.32f, 0.0f), 1.0f) * dayAmount;
+	const float horizon = 1.0f - fmaxf(rayDir.y, 0.0f);
+	const float3 duskSky = make_float3(0.22f, 0.10f, 0.05f) + make_float3(0.35f, 0.16f, 0.06f) * horizon;
+	sky = lerp(sky, duskSky, sunset * (0.35f + 0.65f * horizon));
+	return lerp(sky, nightSky, g_env.NightAmount);
 }
 
 __device__ float3 skyColor(float3 rayDir)
@@ -389,40 +413,42 @@ __device__ float3 skyColor(float3 rayDir)
 
 __device__ float smooth01(float a, float b, float v);
 
-__device__ float3 sunDisk(float3 rayDir, float3 sunDir)
+__device__ float3 diskGlow(float3 rayDir, float3 dir, float3 color, float intensityScale, float sizeScale)
 {
 	rayDir = normalize(rayDir);
-
-	const float mu = fminf(fmaxf(dot(rayDir, sunDir), -1.0f), 1.0f);
+	dir = normalize(dir);
+	const float mu = fminf(fmaxf(dot(rayDir, dir), -1.0f), 1.0f);
 	const float angle = acosf(mu);
 
-	constexpr float scale = 0.125f;
-	constexpr float solarRadius = 0.012f * scale;
-
-	// Bright central spot.
+	const float scale = 0.125f * sizeScale;
+	const float solarRadius = 0.012f * scale;
 	const float coreU = angle / solarRadius;
 	const float core = expf(-2.5f * coreU * coreU);
+	const float innerSigma = 0.035f * scale;
+	const float innerGlow = expf(-0.5f * (angle / innerSigma) * (angle / innerSigma));
+	const float outerSigma = 0.10f * scale;
+	const float outerGlow = expf(-0.5f * (angle / outerSigma) * (angle / outerSigma));
+	const float intensity = core * 12.0f + innerGlow * 0.85f + outerGlow * 0.22f;
+	return color * intensity * intensityScale;
+}
 
-	// Pronounced inner glow.
-	constexpr float innerSigma = 0.035f * scale;
-	const float innerU = angle / innerSigma;
-	const float innerGlow = expf(-0.5f * innerU * innerU);
-
-	// Broad atmospheric glow.
-	constexpr float outerSigma = 0.10f * scale;
-	const float outerU = angle / outerSigma;
-	const float outerGlow = expf(-0.5f * outerU * outerU);
-
-	const float intensity =
-		core * 12.0f +
-		innerGlow * 0.65f +
-		outerGlow * 0.12f;
-
-	const float3 solarColor =
-		g_env.LightColor *
-		make_float3(1.0f, 0.98f, 0.94f);
-
-	return solarColor * intensity * 255.0f;
+__device__ float3 sunDisk(float3 rayDir, float3 sunDir)
+{
+	const float sunset = fminf(fmaxf((0.48f - g_env.SunDirection.y) / 0.48f, 0.0f), 1.0f) * (1.0f - g_env.NightAmount);
+	const float3 noonColor = make_float3(1.0f, 0.92f, 0.78f);
+	const float3 sunsetColor = make_float3(1.0f, 0.10f, 0.015f);
+	const float3 solarColor = lerp(noonColor, sunsetColor, sunset);
+	// Bloom starts near HDR 9. A saturated sunset disk around this brightness blooms orange
+	// without AgX washing the core to white. Noon stays much brighter.
+	const float dusk = fminf(sunset * 1.6f, 1.0f);
+	const float diskIntensity = lerp(255.0f, 3.2f, dusk) * (1.0f - g_env.NightAmount);
+	const float diskSize = lerp(1.0f, 3.2f, dusk);
+	float3 disk = make_float3(0.0f);
+	if (g_env.SunDirection.y > -0.04f)
+		disk += diskGlow(rayDir, g_env.SunDirection, solarColor, diskIntensity, diskSize);
+	if (g_env.MoonDirection.y > -0.02f)
+		disk += diskGlow(rayDir, g_env.MoonDirection, make_float3(0.75f, 0.82f, 1.0f), 40.0f * g_env.NightAmount, 1.0f);
+	return disk;
 }
 
 __device__ float3 atmosphereColor(float3 rayDir)
@@ -470,7 +496,14 @@ __device__ float3 shadeWorld(float3 normal, float3 centerRel, bool inShadow)
 	float3 lightDir = g_env.LightDirection;
 	const float ndotl = fmaxf(dot(normal, lightDir), 0.0f);
 	float3 color = ndotl * (inShadow ? 0.0f : 1.0f) * g_env.LightColor;
-	color += atmosphereColor(normal) * 0.65f * lerp(0.45f, 1.0f, dot(normal, make_float3(0.0f, 1.0f, 0.0f)) * 0.5f + 0.5f);
+	const float hemi = lerp(0.45f, 1.0f, dot(normal, make_float3(0.0f, 1.0f, 0.0f)) * 0.5f + 0.5f);
+	color += atmosphereColor(normal) * 0.65f * hemi;
+	const float night = g_env.NightAmount;
+	color += g_env.AmbientColor * lerp(1.15f, 0.55f, night) * hemi;
+	color += make_float3(0.07f, 0.08f, 0.055f) * lerp(1.0f, 0.28f, night) * hemi;
+	// Keep sunset shadows readable, then drop that fill once night takes over.
+	const float lowSun = 1.0f - fminf(fmaxf(g_env.SunDirection.y * 3.0f, 0.0f), 1.0f);
+	color += make_float3(1.35f, 1.45f, 0.95f) * lowSun * (1.0f - night) * hemi;
 
 	if (!inShadow)
 	{
@@ -1003,13 +1036,15 @@ __global__ void screenDispatchCascades(float3 camera_fwd, float3 camera_up, floa
 		sScaleX = tanf(fov / 2.0f) * aspectRatio;
 		sScaleY = tanf(fov / 2.0f);
 		sFocal = (float)dFrameInfo.Resolution.y * 0.5f / tanf(dFrameInfo.Fov * (0.5f * 3.14159265f / 180.0f));
-		sSunDir = normalize(g_env.LightDirection);
+		sSunDir = normalize(g_env.SunDirection.x == 0.0f && g_env.SunDirection.y == 0.0f && g_env.SunDirection.z == 0.0f
+			? g_env.LightDirection : g_env.SunDirection);
 		sRayleighDensity = expf(-50.0f / kRayleighScaleHeight);
 		sMieDensity = expf(-50.0f / kMieScaleHeight);
 		const float camHeight = (float)camWorld.y * (float)Terrain::WORLD_SCALE;
 		sFogDensity = kFogDensityPerMetre * expf(-camHeight / kFogScaleHeightMetres);
 		sFogDensityT = kFogDensityPerMetre * expf(-fmaxf(camHeight, 0.0f) / kFogScaleHeightMetres);
 		sSunAirMass = fminf(1.0f / fmaxf(sSunDir.y, 0.05f), 20.0f);
+		if (g_env.NightAmount > 0.85f) sSunAirMass = 20.0f;
 	}
 	__syncthreads();
 
@@ -1277,9 +1312,17 @@ void Graphics::ReadTraceStats(unsigned long long out[STAT_COUNT])
 
 void Graphics::SetEnvironment(const Environment& env_v)
 {
+	static Environment previous{};
+	static bool havePrevious = false;
+	const float dirDot = previous.LightDirection.x * env_v.LightDirection.x
+		+ previous.LightDirection.y * env_v.LightDirection.y
+		+ previous.LightDirection.z * env_v.LightDirection.z;
+	const bool lightMoved = !havePrevious || dirDot < 0.9996f;
 	GetGlobalRegistry().set("g_env", env_v);
-	// Cached shadows (and the normals stored with them) belong to the old light.
-	if (hShadeCache) CUDA_SAFE_CALL(cudaMemset(hShadeCache, 0, sizeof(uint64_t) << kShadeCacheLog2));
+	previous = env_v;
+	havePrevious = true;
+	// Cached shadows belong to the old light. Skip the 128 MB clear when the sun barely moved.
+	if (lightMoved && hShadeCache) CUDA_SAFE_CALL(cudaMemset(hShadeCache, 0, sizeof(uint64_t) << kShadeCacheLog2));
 }
 
 void Graphics::SetFOV(float fov)

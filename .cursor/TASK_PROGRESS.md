@@ -1,42 +1,31 @@
-# Landscape performance pass
+# Sunset colour, night ambient, and half-float frame buffer
 
-## Benchmark
-Camera at (0, 2800, 0), pitch -12. Also sky pitch 45, far pitch -2, near pitch -35, close view, and flight to (800, 2120, 0).
+## Objective
+Make the sunset sun and its bloom more orange, darken night ambient light, and store the intermediate frame as 16-bit floats, converting to 8-bit only at present/readback.
 
-## Start of this follow-up
-- Landscape: average 4.05 ms, kernel 2.45 ms
-- Far: average 4.04 ms, kernel 2.48 ms, p99 6.50 ms
-- Sky pitch 45: average 3.45 ms, kernel 1.81 ms
-- Near: average 4.13 ms, kernel 2.29 ms
-- Flight: average 4.90 ms, kernel 2.77 ms, update 0.74 ms, flush 1.17 ms
+## Changes
+- `BGRA16u` channels are IEEE 754 binary16. Trace, bloom, tonemap, and FXAA keep that format. `PresentToSurface` and `ConvertToRgba8` still write RGBA8 at the end.
+- Sunset sun disk and sun-facing sky are pushed toward orange, and the disk is dimmed so AgX does not wash it fully white. Night ambient, moon light, and the old low-sun fill are reduced.
 
-## Current
-- Landscape: average 3.89 ms, p50 4.31 ms, kernel 2.56 ms
-- Far: average 4.31 ms, p50 4.13 ms, p99 10.29 ms, kernel 2.65 ms
-- Sky pitch 45: average 3.24 ms, kernel 1.75 ms
-- Near: average 4.11 ms, kernel 2.41 ms
-- Close: average 3.05 ms, kernel 1.40 ms
-- Flight: average 4.64 ms, kernel 2.79 ms, update 0.75 ms, flush 1.01 ms
+## Verification
+Release x64 build succeeded. Sunset, night, and noon sky captures were inspected. Night terrain is dark and still readable. The sunset bloom is orange; the hottest sun pixel remains pale because AgX desaturates bright highlights. The final image is still 8-bit, so shallow sky gradients can still step.
 
-Landscape and far captures differ from the pre-change images by at most 6 and 3.
+# Day/night, scale, physics, and player controller
 
-## Change
-The 24-sample fog integral still evaluates every midpoint. While the ray stays above sea level, midpoint density is advanced by a constant exponential step instead of a fresh `expf` per sample. Rays that cross sea level keep the clamped exponential.
+## Objective
+Add a day/night cycle, lock world scale at 1 voxel = 10 cm, and add a raycast physics library plus a component-based player controller that walks the landscape.
 
-## Frame split
-On the landscape view, present CPU time is about 0.09 ms. GL swap averages about 2.5 ms and overlaps the GPU frame. Trace plus post is the GPU work behind that wait. Post is about 0.85 ms.
+## Scale
+World units are voxels. `VOXEL_SIZE_METRES = 0.1`, `VOXELS_PER_METRE = 10`. Fog and camera height now convert with metres-per-voxel instead of multiplying by `WORLD_SCALE`.
 
-## Far long traces
-Pitch -2, settled: about 22.5 steps per primary ray, 10.6 outer steps, 12.2 inner steps, 20.3 column skips. Trace-only kernel is about 1.80 ms of a 2.22 ms shaded kernel. The step heatmap shows the expensive pixels in the horizon band, where rays skim the terrain.
+## Day/night
+`DayNightCycle` drives sun and moon direction, light colour, ambient, sky, and stars. Default start is 10:00. A full day lasts 360 seconds. `P` pauses, `[` / `]` change speed. `--time` and `--day-length` set the clock. Capture and observe freeze the clock.
 
-A 4x4 super-chunk max-height skip did not cool that horizon band. Per-cell column tops did: primary steps fell from 22.5 to 17.2 and outer steps from 10.6 to 6.2. The one-cell hop loop cost more than the walk it replaced, the far kernel slowed to about 2.7-2.9 ms, and a few terrain pixels changed by up to 17. That path was removed.
+## Physics and player
+`Physics::Raycast` walks the generated LOD-0 voxels with a DDA. `PlayerController` uses that raycast for ground, steps, and walls. Interactive play starts in walk mode. `Tab` toggles free-fly. Capture, agent, observe, and monte-carlo keep the scripted camera.
 
-## Shadow cutoff and memory
-The 960-unit (96 m) shadow-distance cutoff was removed. Shadow rays run at every hit distance again.
-The per-cell distance-field load is skipped when the super-chunk bound already reaches the 48-cell cap.
+## Fog and walking follow-up
+Fog density is 1.6e-3 per metre so distant haze returned after the metre conversion. Scattering follows sun colour by day, warm light at sunset, and a cool moon/ambient haze at night. The walker averages nearby ground heights, eases vertical motion, steps at 60 Hz, walks at 5.4 m/s and sprints at 9.2 m/s.
 
-After restoring shadows: far average 4.31 ms, kernel 2.65 ms, shadow rays 0.0103 per primary ray. Landscape average 3.89 ms, kernel 2.56 ms, shadow rays 0.0114 per primary ray. Close capture is identical to the earlier close image.
-Far trace DRAM bytes about 441 MB versus 473 MB before, global loads 414 MB versus 435 MB. L2 sector hit rate stays high. Local spill loads remain about 667 MB.
-
-## Not reached
-Landscape, far, near, sky pitch 45, and flight are still above 3 ms. Far p99 is still above 6 ms. Flight also pays about 1.8 ms of streaming update and upload while the camera moves.
+## Verification
+Release x64 build succeeded. Startup self-tests passed: scale, SolidAt vs a generated chunk, downward raycast, and a 1.5 s walk that stayed on the ground. Noon, sunset, and night captures were inspected. Sunset and night keep the ground readable; noon lighting is unchanged. Interactive walking was checked by the startup walk test, not by a live play session.
